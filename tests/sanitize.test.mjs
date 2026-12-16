@@ -26,6 +26,8 @@ function walkFiles(dir) {
   return results;
 }
 
+const JS_HWS = " \\t\\f\\v\\u00a0\\u1680\\u2000-\\u200a\\u202f\\u205f\\u3000\\ufeff";
+
 const FORBIDDEN_PATTERNS = [
   { name: "email_address", regex: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g },
   { name: "mail_link", regex: new RegExp(["mail", "to:"].join(""), "gi") },
@@ -56,8 +58,9 @@ const FORBIDDEN_PATTERNS = [
         ["dis", "cord\\.gg"].join(""),
         ["dis", "cord\\.com/invite"].join(""),
         ["slack", "\\.com/invite"].join(""),
-        `(?<![A-Za-z0-9_-])(?:${["dis", "cord"].join("")}|${["tele", "gram"].join("")}|${["twit", "ter"].join("")}|${["insta", "gram"].join("")}|${["tik", "tok"].join("")}|${["linked", "in"].join("")}|${["sk", "ype"].join("")}|${["blue", "sky"].join("")}|${["bs", "ky"].join("")}|${["whats", "app"].join("")}|${["we", "chat"].join("")}|${["snap", "chat"].join("")}|tg|ig|wa)(?:\\s+(?:handle|username|user|id))?\\s*:\\s*\\x40?[A-Za-z0-9_.-]{2,32}`,
-        `(?<![A-Za-z0-9_-])(?:x|${["sl", "ack"].join("")}|${["th", "reads"].join("")}|${["sig", "nal"].join("")})\\s+(?:handle|username|user|id)\\s*:\\s*\\x40?[A-Za-z0-9_.-]{2,32}`,
+        `(?<![A-Za-z0-9_])(?:${["dis", "cord"].join("")}|${["tele", "gram"].join("")}|${["twit", "ter"].join("")}|${["insta", "gram"].join("")}|${["tik", "tok"].join("")}|${["linked", "in"].join("")}|${["sk", "ype"].join("")}|${["th", "reads"].join("")}|${["blue", "sky"].join("")}|${["bs", "ky"].join("")}|${["sig", "nal"].join("")}|${["whats", "app"].join("")}|${["we", "chat"].join("")}|${["snap", "chat"].join("")}|${["sl", "ack"].join("")}|x|tg|ig|wa)\\s+(?:handle|username|user|id)\\s*:\\s*\\x40?[A-Za-z0-9_.-]{2,32}`,
+        `(?<![A-Za-z0-9_])(?<![A-Za-z0-9_]-)(?:${["dis", "cord"].join("")}|${["tele", "gram"].join("")}|${["twit", "ter"].join("")}|${["insta", "gram"].join("")}|${["tik", "tok"].join("")}|${["linked", "in"].join("")}|${["sk", "ype"].join("")}|${["blue", "sky"].join("")}|${["bs", "ky"].join("")}|${["whats", "app"].join("")}|${["we", "chat"].join("")}|${["snap", "chat"].join("")}|tg|ig|wa)[${JS_HWS}]*:[${JS_HWS}]*\\x40?[A-Za-z0-9_.-]{2,32}`,
+        `(?<![A-Za-z0-9_])(?<![A-Za-z0-9_]-)(?:on|via)[${JS_HWS}]+(?:${["th", "reads"].join("")}|${["sig", "nal"].join("")}|${["sl", "ack"].join("")}|x)[${JS_HWS}]*:[${JS_HWS}]*\\x40?[A-Za-z0-9_.-]{2,32}`,
       ].join("|"),
       "gi",
     ),
@@ -114,10 +117,15 @@ test("social handle sanitizer catches dotted prefixes and platform-labeled handl
   for (const sample of [
     `X ${"handle"}: demo_ops`,
     `X\u00a0${"handle"}:\u00a0demo_ops`,
+    `-${"dis" + "cord"} ${"handle"}: demo_ops`,
+    `-${"dis" + "cord"} ${"handle"}:\ndemo_ops`,
+    `<!--${"insta" + "gram"} ${"handle"}: demo_ops-->`,
     `${"dis" + "cord"} ${"handle"}:\ndemo_ops`,
     `${"insta" + "gram"} ${"handle"}:\r\n  demo_ops`,
     `${"th" + "reads"} ${"handle"}: demo_ops`,
     `${"th" + "reads"} ${"handle"}:\n  demo_ops`,
+    `DM me on ${"th" + "reads"}: demo_ops`,
+    `Message me on ${"sig" + "nal"}: demo_ops.01`,
     `${"sig" + "nal"} ${"handle"}: demo_ops.01`,
     `${"blue" + "sky"} ${"handle"}: demo_ops.bsky.social`,
     `${"sl" + "ack"} ${"handle"}: demo_ops`,
@@ -134,6 +142,9 @@ test("social handle sanitizer catches dotted prefixes and platform-labeled handl
     "for t in threads: t.start()",
     "threads: list[Thread] = []",
     ":root { --signal: red; }",
+    `if ${"dis" + "cord"}:\n    print('ready')`,
+    "foo-wa: bar",
+    "data-tg: ok",
   ]) {
     handleRule.regex.lastIndex = 0;
     socialRule.regex.lastIndex = 0;
