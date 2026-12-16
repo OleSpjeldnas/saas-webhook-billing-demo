@@ -9,6 +9,7 @@ import { DEMO_SCENARIOS, runScenario } from "../src/scenarios.mjs";
 const engine = new BillingWebhookEngine();
 let walkthroughTimer = null;
 let walkthroughIndex = -1;
+let walkthroughRunId = 0;
 
 const WALKTHROUGH_STEPS = [
   {
@@ -252,6 +253,7 @@ function renderAll() {
 }
 
 function stopWalkthrough() {
+  walkthroughRunId += 1;
   if (walkthroughTimer) {
     clearTimeout(walkthroughTimer);
     walkthroughTimer = null;
@@ -260,6 +262,7 @@ function stopWalkthrough() {
 }
 
 async function runWalkthroughStep(index, autoAdvance = true) {
+  const runId = walkthroughRunId;
   if (index >= WALKTHROUGH_STEPS.length) {
     stopWalkthrough();
     document.getElementById("wt-step-tag").textContent = "Complete (6 / 6)";
@@ -277,12 +280,17 @@ async function runWalkthroughStep(index, autoAdvance = true) {
   document.getElementById("wt-progress").style.width = `${Math.round(((index + 1) / WALKTHROUGH_STEPS.length) * 100)}%`;
 
   const res = await step.action();
+  if (runId !== walkthroughRunId) {
+    return;
+  }
   showLastRun(`Walkthrough Step ${index + 1}: ${step.title}`, res);
   renderAll();
 
   if (autoAdvance && index + 1 < WALKTHROUGH_STEPS.length) {
     walkthroughTimer = setTimeout(() => {
-      runWalkthroughStep(index + 1, true);
+      if (runId === walkthroughRunId) {
+        runWalkthroughStep(index + 1, true);
+      }
     }, 3200);
   }
 }

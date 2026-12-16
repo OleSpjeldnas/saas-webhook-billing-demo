@@ -59,10 +59,11 @@ export class BillingWebhookEngine {
     this.tenants = new Map();
     this.idempotencyLedger = new Map();
     this.inFlightDeliveries = new Set();
-    this.inFlightDlqReplays = new Set();
+    this.inFlightDlqReplays = new Map();
     this.supersededSubscriptions = new Map();
     this._tenantLocks = new Map();
     this._retryLock = Promise.resolve();
+    this._epoch = 0;
     this.retryQueue = [];
     this.dlq = [];
     this.auditLog = [];
@@ -128,6 +129,7 @@ export class BillingWebhookEngine {
   }
 
   reset() {
+    this._epoch += 1;
     this.tenants.clear();
     this.idempotencyLedger.clear();
     this.inFlightDeliveries.clear();
@@ -148,6 +150,7 @@ export class BillingWebhookEngine {
   }
 
   _withTenantLock(tenantId, fn) {
+    const lockEpoch = this._epoch;
     const prev = this._tenantLocks.get(tenantId) || Promise.resolve();
     let release;
     const gate = new Promise((resolve) => {
@@ -160,7 +163,7 @@ export class BillingWebhookEngine {
         return await fn();
       } finally {
         release();
-        if (this._tenantLocks.get(tenantId) === tail) {
+        if (lockEpoch === this._epoch && this._tenantLocks.get(tenantId) === tail) {
           this._tenantLocks.delete(tenantId);
         }
       }
@@ -211,69 +214,77 @@ export class BillingWebhookEngine {
     if (!Number.isInteger(payload.event_version) || payload.event_version < 1) {
       return "Field event_version must be a positive integer";
     }
-    if (
-      payload.plan !== undefined &&
-      (typeof payload.plan !== "string" || !Object.prototype.hasOwnProperty.call(PLAN_CATALOG, payload.plan))
-    ) {
-      return `Unknown plan: ${payload.plan}`;
-    }
-    if (
-      payload.seat_limit !== undefined &&
-      (!Number.isInteger(payload.seat_limit) || payload.seat_limit < 0 || payload.seat_limit > 10000)
-    ) {
-      return "Field seat_limit must be an integer between 0 and 10000";
+    if (payload.event_type !== "subscription.canceled") {
+      if (typeof payload.plan !== "string" || !Object.prototype.hasOwnProperty.call(PLAN_CATALOG, payload.plan)) {
+        return `Missing or unknown plan for ${payload.event_type}: ${payload.plan}`;
+      }
+      if (!Number.isInteger(payload.seat_limit) || payload.seat_limit < 0 || payload.seat_limit > 10000) {
+        return `Field seat_limit must be an integer between 0 and 10000 for ${payload.event_type}`;
+      }
+    } else {
+      if (
+        payload.plan !== undefined &&
+        (typeof payload.plan !== "string" || !Object.prototype.hasOwnProperty.call(PLAN_CATALOG, payload.plan))
+      ) {
+        return `Unknown plan: ${payload.plan}`;
+      }
+      if (
+        payload.seat_limit !== undefined &&
+        (!Number.isInteger(payload.seat_limit) || payload.seat_limit < 0 || payload.seat_limit > 10000)
+      ) {
+        return "Field seat_limit must be an integer between 0 and 10000";
+      }
     }
     return null;
   }
 
-  _computeNextTenantState(currentTenant, event, nowIso) {
-    const basePlan = event.plan || (currentTenant ? currentTenant.plan : "free");
-    const catalog = PLAN_CATALOG[basePlan] || PLAN_CATALOG.free;
-    const base = currentTenant
-      ? clone(currentTenant)
-      : {
-          tenant_id: event.tenant_id,
-          subscription_id: event.subscription_id,
-          plan: basePlan,
-          seat_limit: catalog.seat_limit,
-          entitlements: [...catalog.entitlements],
-          status: "active",
-          last_event_version: 0,
-          last_event_type: "initialized",
-          updated_at: nowIso,
-        };
-
-    if (event.event_type === "subscription.created" || event.event_type === "subscription.updated") {
-      base.plan = basePlan;
-      base.seat_limit = event.seat_limit ?? catalog.seat_limit;
-      base.entitlements = [...catalog.entitlements];
-      base.status = "active";
-    } else if (event.event_type === "invoice.paid") {
-      if (event.plan) {
-        base.plan = basePlan;
-        base.entitlements = [...catalog.entitlements];
-      }
-      base.seat_limit = event.seat_limit ?? PLAN_CATALOG[base.plan].seat_limit;
-      base.status = "active";
-    } else if (event.event_type === "invoice.payment_failed") {
-      base.status = "past_due";
-    } else if (event.event_type === "subscription.canceled") {
-      base.status = "canceled";
-      base.plan = "free";
-      base.seat_limit = PLAN_CATALOG.free.seat_limit;
-      base.entitlements = [...PLAN_CATALOG.free.entitlements];
+  _computeNextTenantState(_currentTenant, event, nowIso) {
+    // Full-snapshot state derivation: next entitlements depend strictly on the incoming event,
+    // guaranteeing arrival-order independence under monotonic event_version ordering.
+    if (event.event_type === "subscription.canceled") {
+      return {
+        tenant_id: event.tenant_id,
+        subscription_id: event.subscription_id,
+        plan: "free",
+        seat_limit: PLAN_CATALOG.free.seat_limit,
+        entitlements: [...PLAN_CATALOG.free.entitlements],
+        status: "canceled",
+        last_event_version: event.event_version,
+        last_event_type: event.event_type,
+        updated_at: nowIso,
+      };
     }
 
-    base.subscription_id = event.subscription_id;
-    base.last_event_version = event.event_version;
-    base.last_event_type = event.event_type;
-    base.updated_at = nowIso;
-    return base;
+    const catalog = PLAN_CATALOG[event.plan];
+    const status = event.event_type === "invoice.payment_failed" ? "past_due" : "active";
+    return {
+      tenant_id: event.tenant_id,
+      subscription_id: event.subscription_id,
+      plan: event.plan,
+      seat_limit: event.seat_limit,
+      entitlements: [...catalog.entitlements],
+      status,
+      last_event_version: event.event_version,
+      last_event_type: event.event_type,
+      updated_at: nowIso,
+    };
   }
 
   async _invokeDownstream(nextTenantState, event) {
     if (this.downstreamHook) {
-      return this.downstreamHook(nextTenantState, event);
+      try {
+        const res = await this.downstreamHook(nextTenantState, event);
+        if (res && typeof res === "object") {
+          return res;
+        }
+        return { ok: false, statusCode: 503, error: "Downstream hook returned invalid response" };
+      } catch (err) {
+        return {
+          ok: false,
+          statusCode: 503,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
     }
     if (!this.downstreamHealthy) {
       return { ok: false, statusCode: 503, error: this.downstreamFailureReason };
@@ -281,7 +292,20 @@ export class BillingWebhookEngine {
     return { ok: true, statusCode: 200 };
   }
 
-  async _applyEventCore(event, sourceTag) {
+  async _applyEventCore(event, sourceTag, opEpoch = this._epoch) {
+    if (opEpoch !== this._epoch) {
+      return {
+        applied: false,
+        retryable: false,
+        abortedByReset: true,
+        result: {
+          statusCode: 409,
+          status: "aborted_by_reset",
+          delivery_id: event.delivery_id,
+          tenant_id: event.tenant_id,
+        },
+      };
+    }
     const existing = this.tenants.get(event.tenant_id);
     const superseded = this.supersededSubscriptions.get(event.tenant_id);
     const isSupersededSub = Boolean(superseded && superseded.has(event.subscription_id));
@@ -325,6 +349,19 @@ export class BillingWebhookEngine {
     const nowIso = new Date(this.clockMs()).toISOString();
     const nextState = this._computeNextTenantState(existing, event, nowIso);
     const downstream = await this._invokeDownstream(nextState, event);
+    if (opEpoch !== this._epoch) {
+      return {
+        applied: false,
+        retryable: false,
+        abortedByReset: true,
+        result: {
+          statusCode: 409,
+          status: "aborted_by_reset",
+          delivery_id: event.delivery_id,
+          tenant_id: event.tenant_id,
+        },
+      };
+    }
     if (!downstream.ok) {
       return {
         applied: false,
@@ -406,6 +443,7 @@ export class BillingWebhookEngine {
 
   async receiveWebhook({ rawBody, signatureHeader, nowSec }) {
     const startPerf = nowPerfMs();
+    const opEpoch = this._epoch;
     this.counters.total_received += 1;
 
     const currentSec = Number.isFinite(nowSec) ? nowSec : Math.floor(this.clockMs() / 1000);
@@ -416,6 +454,9 @@ export class BillingWebhookEngine {
       nowSec: currentSec,
       toleranceSec: this.replayWindowSec,
     });
+    if (opEpoch !== this._epoch) {
+      return { statusCode: 409, status: "aborted_by_reset" };
+    }
 
     if (!sigCheck.valid) {
       if (sigCheck.reason === "replay_window_exceeded") {
@@ -501,6 +542,14 @@ export class BillingWebhookEngine {
     this.inFlightDeliveries.add(payload.delivery_id);
     try {
       return await this._withTenantLock(payload.tenant_id, async () => {
+        if (opEpoch !== this._epoch) {
+          return {
+            statusCode: 409,
+            status: "aborted_by_reset",
+            delivery_id: payload.delivery_id,
+            tenant_id: payload.tenant_id,
+          };
+        }
         if (this.idempotencyLedger.has(payload.delivery_id)) {
           const prior = this.idempotencyLedger.get(payload.delivery_id);
           this.counters.deduplicated += 1;
@@ -524,7 +573,15 @@ export class BillingWebhookEngine {
           };
         }
 
-        const attempt = await this._applyEventCore(payload, "direct");
+        const attempt = await this._applyEventCore(payload, "direct", opEpoch);
+        if (attempt.abortedByReset || opEpoch !== this._epoch) {
+          return {
+            statusCode: 409,
+            status: "aborted_by_reset",
+            delivery_id: payload.delivery_id,
+            tenant_id: payload.tenant_id,
+          };
+        }
         if (attempt.retryable) {
           const nowMs = this.clockMs();
           const backoffMs = this.baseBackoffMs;
@@ -580,101 +637,139 @@ export class BillingWebhookEngine {
         return attempt.result;
       });
     } finally {
-      this.inFlightDeliveries.delete(payload.delivery_id);
+      if (opEpoch === this._epoch) {
+        this.inFlightDeliveries.delete(payload.delivery_id);
+      }
     }
   }
 
   async processRetryQueue({ forceAll = false, nowMs } = {}) {
+    const opEpoch = this._epoch;
     const runPass = async () => {
+      if (opEpoch !== this._epoch) {
+        return {
+          aborted_by_reset: true,
+          processed_count: 0,
+          remaining_retry_count: this.retryQueue.length,
+          dlq_pending_count: this.dlq.filter((d) => d.status === "pending_manual_replay").length,
+          results: [],
+        };
+      }
       const currentMs = Number.isFinite(nowMs) ? nowMs : this.clockMs();
       const jobsSnapshot = [...this.retryQueue];
       this.retryQueue = [];
       const remaining = [];
       const processed = [];
+      let idx = 0;
 
-      for (const job of jobsSnapshot) {
-        if (!forceAll && job.next_retry_at_ms > currentMs) {
-          remaining.push(job);
-          continue;
-        }
-
-        const nextAttemptNum = job.attempt + 1;
-        const attempt = await this._withTenantLock(job.tenant_id, () =>
-          this._applyEventCore(job.payload, "retry"),
-        );
-        if (!attempt.retryable) {
-          processed.push({
-            retry_id: job.retry_id,
-            delivery_id: job.delivery_id,
-            outcome: attempt.result.status,
-            attempts_used: nextAttemptNum,
-          });
-          continue;
-        }
-
-        if (nextAttemptNum >= job.max_attempts) {
-          const dlqItem = {
-            dlq_id: `dlq_${String(this.dlq.length + 1).padStart(4, "0")}`,
-            delivery_id: job.delivery_id,
-            tenant_id: job.tenant_id,
-            attempts_exhausted: nextAttemptNum,
-            last_error: attempt.error,
-            parked_at: new Date(currentMs).toISOString(),
-            status: "pending_manual_replay",
-            payload: clone(job.payload),
-          };
-          this.dlq.push(dlqItem);
-          this.counters.dlq_parked += 1;
-
-          const existingLedger = this.idempotencyLedger.get(job.delivery_id);
-          if (existingLedger) {
-            existingLedger.status = "dlq_parked";
-            existingLedger.updated_at = dlqItem.parked_at;
+      try {
+        for (; idx < jobsSnapshot.length; idx += 1) {
+          if (opEpoch !== this._epoch) {
+            return {
+              aborted_by_reset: true,
+              processed_count: processed.length,
+              remaining_retry_count: this.retryQueue.length,
+              dlq_pending_count: this.dlq.filter((d) => d.status === "pending_manual_replay").length,
+              results: processed,
+            };
           }
-          this._recordAudit({
-            action: "webhook_moved_to_dlq",
-            delivery_id: job.delivery_id,
-            tenant_id: job.tenant_id,
-            event_type: job.payload.event_type,
-            event_version: job.payload.event_version,
-            outcome: "dlq_parked",
-            detail: `Exhausted ${nextAttemptNum}/${job.max_attempts} attempts (${attempt.error}); moved to ${dlqItem.dlq_id}`,
-          });
-          processed.push({
-            retry_id: job.retry_id,
-            delivery_id: job.delivery_id,
-            outcome: "dlq_parked",
-            dlq_id: dlqItem.dlq_id,
-            attempts_used: nextAttemptNum,
-          });
-        } else {
-          const nextBackoffMs = this.baseBackoffMs * Math.pow(2, nextAttemptNum - 1);
-          job.attempt = nextAttemptNum;
-          job.backoff_ms = nextBackoffMs;
-          job.next_retry_at_ms = currentMs + nextBackoffMs;
-          job.next_retry_at = new Date(job.next_retry_at_ms).toISOString();
-          job.last_error = attempt.error;
-          remaining.push(job);
-          this._recordAudit({
-            action: "webhook_retry_rescheduled",
-            delivery_id: job.delivery_id,
-            tenant_id: job.tenant_id,
-            event_type: job.payload.event_type,
-            event_version: job.payload.event_version,
-            outcome: "retry_rescheduled",
-            detail: `Attempt ${nextAttemptNum}/${job.max_attempts} failed (${attempt.error}); exponential backoff ${nextBackoffMs}ms`,
-          });
-          processed.push({
-            retry_id: job.retry_id,
-            delivery_id: job.delivery_id,
-            outcome: "retry_rescheduled",
-            attempt: nextAttemptNum,
-            next_backoff_ms: nextBackoffMs,
-          });
+          const job = jobsSnapshot[idx];
+          if (!forceAll && job.next_retry_at_ms > currentMs) {
+            remaining.push(job);
+            continue;
+          }
+
+          const nextAttemptNum = job.attempt + 1;
+          const attempt = await this._withTenantLock(job.tenant_id, () =>
+            this._applyEventCore(job.payload, "retry", opEpoch),
+          );
+          if (attempt.abortedByReset || opEpoch !== this._epoch) {
+            return {
+              aborted_by_reset: true,
+              processed_count: processed.length,
+              remaining_retry_count: this.retryQueue.length,
+              dlq_pending_count: this.dlq.filter((d) => d.status === "pending_manual_replay").length,
+              results: processed,
+            };
+          }
+          if (!attempt.retryable) {
+            processed.push({
+              retry_id: job.retry_id,
+              delivery_id: job.delivery_id,
+              outcome: attempt.result.status,
+              attempts_used: nextAttemptNum,
+            });
+            continue;
+          }
+
+          if (nextAttemptNum >= job.max_attempts) {
+            const dlqItem = {
+              dlq_id: `dlq_${String(this.dlq.length + 1).padStart(4, "0")}`,
+              delivery_id: job.delivery_id,
+              tenant_id: job.tenant_id,
+              attempts_exhausted: nextAttemptNum,
+              last_error: attempt.error,
+              parked_at: new Date(currentMs).toISOString(),
+              status: "pending_manual_replay",
+              payload: clone(job.payload),
+            };
+            this.dlq.push(dlqItem);
+            this.counters.dlq_parked += 1;
+
+            const existingLedger = this.idempotencyLedger.get(job.delivery_id);
+            if (existingLedger) {
+              existingLedger.status = "dlq_parked";
+              existingLedger.updated_at = dlqItem.parked_at;
+            }
+            this._recordAudit({
+              action: "webhook_moved_to_dlq",
+              delivery_id: job.delivery_id,
+              tenant_id: job.tenant_id,
+              event_type: job.payload.event_type,
+              event_version: job.payload.event_version,
+              outcome: "dlq_parked",
+              detail: `Exhausted ${nextAttemptNum}/${job.max_attempts} attempts (${attempt.error}); moved to ${dlqItem.dlq_id}`,
+            });
+            processed.push({
+              retry_id: job.retry_id,
+              delivery_id: job.delivery_id,
+              outcome: "dlq_parked",
+              dlq_id: dlqItem.dlq_id,
+              attempts_used: nextAttemptNum,
+            });
+          } else {
+            const nextBackoffMs = this.baseBackoffMs * Math.pow(2, nextAttemptNum - 1);
+            job.attempt = nextAttemptNum;
+            job.backoff_ms = nextBackoffMs;
+            job.next_retry_at_ms = currentMs + nextBackoffMs;
+            job.next_retry_at = new Date(job.next_retry_at_ms).toISOString();
+            job.last_error = attempt.error;
+            remaining.push(job);
+            this._recordAudit({
+              action: "webhook_retry_rescheduled",
+              delivery_id: job.delivery_id,
+              tenant_id: job.tenant_id,
+              event_type: job.payload.event_type,
+              event_version: job.payload.event_version,
+              outcome: "retry_rescheduled",
+              detail: `Attempt ${nextAttemptNum}/${job.max_attempts} failed (${attempt.error}); exponential backoff ${nextBackoffMs}ms`,
+            });
+            processed.push({
+              retry_id: job.retry_id,
+              delivery_id: job.delivery_id,
+              outcome: "retry_rescheduled",
+              attempt: nextAttemptNum,
+              next_backoff_ms: nextBackoffMs,
+            });
+          }
+        }
+      } finally {
+        if (opEpoch === this._epoch) {
+          const unprocessed = jobsSnapshot.slice(idx);
+          this.retryQueue = [...remaining, ...unprocessed, ...this.retryQueue];
         }
       }
 
-      this.retryQueue = [...remaining, ...this.retryQueue];
       return {
         processed_count: processed.length,
         remaining_retry_count: this.retryQueue.length,
@@ -692,11 +787,16 @@ export class BillingWebhookEngine {
   }
 
   async replayDlqItem(dlqId) {
+    const opEpoch = this._epoch;
     const item = this.dlq.find((entry) => entry.dlq_id === dlqId);
     if (!item) {
       return { statusCode: 404, status: "not_found", reason: `DLQ item ${dlqId} not found` };
     }
-    if (item.status === "replayed" || this.inFlightDlqReplays.has(dlqId)) {
+    if (this.inFlightDlqReplays.has(dlqId)) {
+      const sharedResult = await this.inFlightDlqReplays.get(dlqId);
+      return clone(sharedResult);
+    }
+    if (item.status === "replayed") {
       return {
         statusCode: 200,
         status: "already_replayed",
@@ -705,48 +805,70 @@ export class BillingWebhookEngine {
       };
     }
 
-    this.inFlightDlqReplays.add(dlqId);
-    try {
-      return await this._withTenantLock(item.tenant_id, async () => {
-        if (item.status === "replayed") {
+    const replayPromise = (async () => {
+      try {
+        return await this._withTenantLock(item.tenant_id, async () => {
+          if (opEpoch !== this._epoch) {
+            return {
+              statusCode: 409,
+              status: "aborted_by_reset",
+              dlq_id: dlqId,
+              delivery_id: item.delivery_id,
+            };
+          }
+          if (item.status === "replayed") {
+            return {
+              statusCode: 200,
+              status: "already_replayed",
+              dlq_id: dlqId,
+              delivery_id: item.delivery_id,
+            };
+          }
+
+          const attempt = await this._applyEventCore(item.payload, "dlq_replay", opEpoch);
+          if (attempt.abortedByReset || opEpoch !== this._epoch) {
+            return {
+              statusCode: 409,
+              status: "aborted_by_reset",
+              dlq_id: dlqId,
+              delivery_id: item.delivery_id,
+            };
+          }
+          if (attempt.retryable) {
+            this._recordAudit({
+              action: "dlq_replay_failed",
+              delivery_id: item.delivery_id,
+              tenant_id: item.tenant_id,
+              outcome: "downstream_still_unavailable",
+              detail: `Manual replay of ${dlqId} blocked: ${attempt.error}`,
+            });
+            return {
+              statusCode: 503,
+              status: "replay_failed",
+              dlq_id: dlqId,
+              reason: attempt.error,
+            };
+          }
+
+          item.status = "replayed";
+          item.replayed_at = new Date(this.clockMs()).toISOString();
           return {
             statusCode: 200,
-            status: "already_replayed",
+            status: attempt.result.status,
             dlq_id: dlqId,
             delivery_id: item.delivery_id,
+            tenant: attempt.result.tenant,
           };
+        });
+      } finally {
+        if (opEpoch === this._epoch) {
+          this.inFlightDlqReplays.delete(dlqId);
         }
+      }
+    })();
 
-        const attempt = await this._applyEventCore(item.payload, "dlq_replay");
-        if (attempt.retryable) {
-          this._recordAudit({
-            action: "dlq_replay_failed",
-            delivery_id: item.delivery_id,
-            tenant_id: item.tenant_id,
-            outcome: "downstream_still_unavailable",
-            detail: `Manual replay of ${dlqId} blocked: ${attempt.error}`,
-          });
-          return {
-            statusCode: 503,
-            status: "replay_failed",
-            dlq_id: dlqId,
-            reason: attempt.error,
-          };
-        }
-
-        item.status = "replayed";
-        item.replayed_at = new Date(this.clockMs()).toISOString();
-        return {
-          statusCode: 200,
-          status: attempt.result.status,
-          dlq_id: dlqId,
-          delivery_id: item.delivery_id,
-          tenant: attempt.result.tenant,
-        };
-      });
-    } finally {
-      this.inFlightDlqReplays.delete(dlqId);
-    }
+    this.inFlightDlqReplays.set(dlqId, replayPromise);
+    return clone(await replayPromise);
   }
 
   _recordLatency(startPerf) {

@@ -30,7 +30,10 @@ const FORBIDDEN_PATTERNS = [
   { name: "email_address", regex: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g },
   { name: "mail_link", regex: new RegExp(["mail", "to:"].join(""), "gi") },
   { name: "tel_link", regex: new RegExp(["\\btel", ":"].join(""), "gi") },
-  { name: "phone_number", regex: /(?:\+?\d{1,3}[\s.-])?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b/g },
+  {
+    name: "phone_number",
+    regex: /(?:(?<![A-Za-z0-9])(?:\+|00)[1-9](?:[\s().-]*\d){6,14}\b|(?<![A-Za-z0-9])\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b)/g,
+  },
   {
     name: "booking_or_social_contact",
     regex: new RegExp(

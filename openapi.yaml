@@ -160,12 +160,26 @@ components:
   schemas:
     BillingWebhookEvent:
       type: object
+      description: >
+        Full-snapshot billing webhook event. All non-cancellation events must include both
+        plan and seat_limit so entitlement state is strictly arrival-order independent under
+        monotonic event_version ordering.
       required:
         - delivery_id
         - event_type
         - tenant_id
         - subscription_id
         - event_version
+      allOf:
+        - if:
+            properties:
+              event_type:
+                not:
+                  const: subscription.canceled
+          then:
+            required:
+              - plan
+              - seat_limit
       properties:
         delivery_id:
           type: string
