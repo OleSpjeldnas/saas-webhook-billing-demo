@@ -299,7 +299,7 @@ export class BillingWebhookEngine {
     return { ok: true, statusCode: 200 };
   }
 
-  _tenantStatesEqual(a, b) {
+  _entitlementStatesEqual(a, b) {
     if (!a || !b) {
       return a === b;
     }
@@ -309,21 +309,39 @@ export class BillingWebhookEngine {
       a.plan === b.plan &&
       a.seat_limit === b.seat_limit &&
       a.status === b.status &&
-      a.last_event_version === b.last_event_version &&
       a.last_event_type === b.last_event_type &&
       JSON.stringify(a.entitlements) === JSON.stringify(b.entitlements)
     );
   }
 
+  _tenantStatesEqual(a, b) {
+    if (!a || !b) {
+      return a === b;
+    }
+    return this._entitlementStatesEqual(a, b) && a.last_event_version === b.last_event_version;
+  }
+
+  _compareDeliveryIds(a, b) {
+    const sa = String(a);
+    const sb = String(b);
+    if (sa < sb) return -1;
+    if (sa > sb) return 1;
+    return 0;
+  }
+
   _foldTenantEvents(tenantId, events, fallbackNowIso = "") {
     let current = this.seededTenants.has(tenantId) ? clone(this.seededTenants.get(tenantId)) : null;
+    let maxSeenVersion = current ? current.last_event_version : 0;
     const superseded = new Set();
     const sorted = [...events].sort(
-      (a, b) => a.event_version - b.event_version || String(a.delivery_id).localeCompare(String(b.delivery_id)),
+      (a, b) => a.event_version - b.event_version || this._compareDeliveryIds(a.delivery_id, b.delivery_id),
     );
     const ignoredReasonByDelivery = new Map();
 
     for (const ev of sorted) {
+      if (ev.event_version > maxSeenVersion) {
+        maxSeenVersion = ev.event_version;
+      }
       const isSuperseded = superseded.has(ev.subscription_id);
       const isStale = Boolean(current && ev.event_version <= current.last_event_version);
       if (isSuperseded || isStale) {
@@ -334,6 +352,10 @@ export class BillingWebhookEngine {
         superseded.add(current.subscription_id);
       }
       current = this._computeNextTenantState(current, ev, ev._recorded_at || fallbackNowIso);
+    }
+
+    if (current && maxSeenVersion > current.last_event_version) {
+      current = { ...current, last_event_version: maxSeenVersion };
     }
 
     return { state: current, superseded, ignoredReasonByDelivery };
@@ -359,29 +381,40 @@ export class BillingWebhookEngine {
     const candidateEvent = { ...clone(event), _recorded_at: nowIso };
     const candidateEvents = [...tenantEvents.values(), candidateEvent];
     const folded = this._foldTenantEvents(event.tenant_id, candidateEvents, nowIso);
-    const stateChanged = !this._tenantStatesEqual(existing, folded.state);
+    const entitlementsChanged = !this._entitlementStatesEqual(existing, folded.state);
+    const versionAdvanced = Boolean(
+      folded.state && (!existing || folded.state.last_event_version > existing.last_event_version),
+    );
+    const eventWasIgnored = folded.ignoredReasonByDelivery.has(event.delivery_id);
+    const shouldApply = entitlementsChanged || (versionAdvanced && !eventWasIgnored);
 
-    if (!stateChanged) {
+    if (!shouldApply) {
+      const prevVersion = existing ? existing.last_event_version : 0;
       if (!this.canonicalTenantEvents.has(event.tenant_id)) {
         this.canonicalTenantEvents.set(event.tenant_id, new Map());
       }
       this.canonicalTenantEvents.get(event.tenant_id).set(event.delivery_id, candidateEvent);
       this.supersededSubscriptions.set(event.tenant_id, folded.superseded);
+      if (existing && folded.state && folded.state.last_event_version > existing.last_event_version) {
+        const updatedExisting = { ...existing, last_event_version: folded.state.last_event_version };
+        this.tenants.set(event.tenant_id, updatedExisting);
+      }
+      const preservedTenant = this.tenants.get(event.tenant_id) || existing;
       this.counters.stale_ignored += 1;
 
       const ignoreKind = folded.ignoredReasonByDelivery.get(event.delivery_id) || "stale";
       const isSupersededSub = ignoreKind === "superseded" || folded.superseded.has(event.subscription_id);
       const reasonDetail = isSupersededSub
-        ? `Superseded subscription ${event.subscription_id} (v${event.event_version}) rejected after tenant transitioned to ${existing?.subscription_id} (v${existing?.last_event_version}, ${existing?.status}); state preserved`
-        : `Incoming v${event.event_version} <= current v${existing?.last_event_version ?? 0} (${existing?.status ?? "none"}); state preserved`;
+        ? `Superseded subscription ${event.subscription_id} (v${event.event_version}) rejected after tenant transitioned to ${preservedTenant?.subscription_id} (v${prevVersion}, ${preservedTenant?.status}); state preserved`
+        : `Incoming v${event.event_version} <= current v${prevVersion} (${preservedTenant?.status ?? "none"}); state preserved`;
       const result = {
         statusCode: 200,
         status: "ignored_stale_version",
         delivery_id: event.delivery_id,
         tenant_id: event.tenant_id,
         incoming_version: event.event_version,
-        current_version: existing ? existing.last_event_version : 0,
-        tenant: existing ? clone(existing) : null,
+        current_version: prevVersion,
+        tenant: preservedTenant ? clone(preservedTenant) : null,
       };
       this.idempotencyLedger.set(event.delivery_id, {
         delivery_id: event.delivery_id,

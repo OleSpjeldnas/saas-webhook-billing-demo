@@ -645,7 +645,15 @@ test("multi-subscription supersession converges identically across all 24 arriva
   assert.equal(allPerms.length, 24);
 
   for (const order of allPerms) {
-    const eng = new BillingWebhookEngine({ clockMs: () => nowSec * 1000 });
+    const downstreamVersions = [];
+    const eng = new BillingWebhookEngine({
+      clockMs: () => nowSec * 1000,
+      downstreamHook: async (nextTenantState) => {
+        downstreamVersions.push(nextTenantState.last_event_version);
+        return { ok: true, statusCode: 200 };
+      },
+    });
+    let prevStoredVersion = eng.tenants.get("tenant-alpha").last_event_version;
     for (const ev of order) {
       const rawBody = JSON.stringify(ev);
       const signatureHeader = await signWebhookPayload({
@@ -655,16 +663,79 @@ test("multi-subscription supersession converges identically across all 24 arriva
       });
       const res = await eng.receiveWebhook({ rawBody, signatureHeader, nowSec });
       assert.equal(res.statusCode, 200);
+      const currentStoredVersion = eng.tenants.get("tenant-alpha").last_event_version;
+      assert.ok(
+        currentStoredVersion >= prevStoredVersion,
+        `Stored version regressed ${prevStoredVersion} -> ${currentStoredVersion} for order ${order.map((e) => e.event_version).join(",")}`,
+      );
+      prevStoredVersion = currentStoredVersion;
+    }
+    for (let i = 1; i < downstreamVersions.length; i += 1) {
+      assert.ok(
+        downstreamVersions[i] >= downstreamVersions[i - 1],
+        `Downstream version regressed ${downstreamVersions[i - 1]} -> ${downstreamVersions[i]} for order ${order.map((e) => e.event_version).join(",")}`,
+      );
     }
     const finalState = eng.tenants.get("tenant-alpha");
     assert.equal(finalState.subscription_id, "sub_alpha_C");
     assert.equal(finalState.status, "canceled");
     assert.equal(finalState.plan, "free");
     assert.equal(finalState.seat_limit, 3);
-    assert.equal(finalState.last_event_version, 4);
+    assert.equal(finalState.last_event_version, 5);
     assert.deepEqual(finalState.entitlements, ["core_api"]);
     assert.equal(eng.getMetrics().state_drift_count, 0);
   }
+});
+
+test("same-version Unicode-equivalent delivery_ids converge deterministically independent of arrival order", async () => {
+  const nowSec = 1_760_000_850;
+  const evNfd = {
+    delivery_id: "del_e\u0301",
+    event_type: "subscription.updated",
+    tenant_id: "tenant-alpha",
+    subscription_id: "sub_alpha_01",
+    event_version: 3,
+    plan: "growth",
+    seat_limit: 25,
+  };
+  const evNfc = {
+    delivery_id: "del_\u00e9",
+    event_type: "subscription.updated",
+    tenant_id: "tenant-alpha",
+    subscription_id: "sub_alpha_01",
+    event_version: 3,
+    plan: "enterprise",
+    seat_limit: 120,
+  };
+
+  async function runOrder(order) {
+    const eng = new BillingWebhookEngine({ clockMs: () => nowSec * 1000 });
+    let prevVersion = eng.tenants.get("tenant-alpha").last_event_version;
+    for (const ev of order) {
+      const rawBody = JSON.stringify(ev);
+      const signatureHeader = await signWebhookPayload({
+        secret: eng.webhookSecret,
+        rawBody,
+        timestampSec: nowSec,
+      });
+      const res = await eng.receiveWebhook({ rawBody, signatureHeader, nowSec });
+      assert.equal(res.statusCode, 200);
+      const nextVersion = eng.tenants.get("tenant-alpha").last_event_version;
+      assert.ok(nextVersion >= prevVersion);
+      prevVersion = nextVersion;
+    }
+    assert.equal(eng.getMetrics().state_drift_count, 0);
+    return eng.tenants.get("tenant-alpha");
+  }
+
+  const stateA = await runOrder([evNfd, evNfc]);
+  const stateB = await runOrder([evNfc, evNfd]);
+  assert.equal(stateA.plan, stateB.plan);
+  assert.equal(stateA.seat_limit, stateB.seat_limit);
+  assert.equal(stateA.last_event_version, 3);
+  assert.equal(stateB.last_event_version, 3);
+  assert.equal(stateA.plan, "growth");
+  assert.equal(stateA.seat_limit, 25);
 });
 
 test("runScenario() aborts cleanly when engine.reset() fires before first signWebhookPayload resolves", async () => {
