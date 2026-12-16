@@ -646,18 +646,13 @@ test("multi-subscription supersession converges identically across all 24 arriva
 
   for (const order of allPerms) {
     const downstreamEvents = [];
-    let consumerAppliedRevision = 0;
+    const observedRevisions = [];
     let consumerState = null;
     const eng = new BillingWebhookEngine({
       clockMs: () => nowSec * 1000,
       downstreamHook: async (nextTenantState) => {
         downstreamEvents.push(structuredClone(nextTenantState));
-        // Downstream consumer enforcing STRICTLY INCREASING state_revision
-        assert.ok(
-          nextTenantState.state_revision > consumerAppliedRevision,
-          `Downstream state_revision not strictly increasing: ${consumerAppliedRevision} -> ${nextTenantState.state_revision} for order ${order.map((e) => e.event_version).join(",")}`,
-        );
-        consumerAppliedRevision = nextTenantState.state_revision;
+        observedRevisions.push(nextTenantState.state_revision);
         consumerState = structuredClone(nextTenantState);
         return { ok: true, statusCode: 200 };
       },
@@ -680,6 +675,14 @@ test("multi-subscription supersession converges identically across all 24 arriva
       prevStoredVersion = currentStoredVersion;
     }
     assert.ok(downstreamEvents.length >= 1);
+    // Verify strictly increasing state_revision OUTSIDE downstreamHook (so engine try/catch cannot mask assertion failures)
+    assert.ok(observedRevisions[0] > 0);
+    for (let i = 1; i < observedRevisions.length; i += 1) {
+      assert.ok(
+        observedRevisions[i] > observedRevisions[i - 1],
+        `Downstream state_revision not strictly increasing: ${observedRevisions[i - 1]} -> ${observedRevisions[i]} for order ${order.map((e) => e.event_version).join(",")}`,
+      );
+    }
     const finalState = eng.tenants.get("tenant-alpha");
     assert.equal(finalState.subscription_id, "sub_alpha_C");
     assert.equal(finalState.status, "canceled");
@@ -699,23 +702,18 @@ test("multi-subscription supersession converges identically across all 24 arriva
   // Also verify all 24 permutations with a transient 503 on the very first downstream hook call + retry recovery
   for (const order of allPerms) {
     let firstCall = true;
-    let lastAttemptedRevision = 0;
-    let consumerAppliedRevision = 0;
+    const attemptedRevisions = [];
+    const appliedRevisions = [];
     let consumerState = null;
     const eng = new BillingWebhookEngine({
       clockMs: () => nowSec * 1000,
       downstreamHook: async (nextTenantState) => {
-        assert.ok(
-          nextTenantState.state_revision > lastAttemptedRevision,
-          `503-injected state_revision not strictly increasing: ${lastAttemptedRevision} -> ${nextTenantState.state_revision} for order ${order.map((e) => e.event_version).join(",")}`,
-        );
-        lastAttemptedRevision = nextTenantState.state_revision;
+        attemptedRevisions.push(nextTenantState.state_revision);
         if (firstCall) {
           firstCall = false;
           return { ok: false, statusCode: 503, error: "Injected transient 503" };
         }
-        assert.ok(nextTenantState.state_revision > consumerAppliedRevision);
-        consumerAppliedRevision = nextTenantState.state_revision;
+        appliedRevisions.push(nextTenantState.state_revision);
         consumerState = structuredClone(nextTenantState);
         return { ok: true, statusCode: 200 };
       },
@@ -732,6 +730,21 @@ test("multi-subscription supersession converges identically across all 24 arriva
     }
     const retryRes = await eng.processRetryQueue({ forceAll: true });
     assert.equal(retryRes.remaining_retry_count, 0);
+    // Verify strictly increasing attempted and applied revisions OUTSIDE downstreamHook
+    assert.ok(attemptedRevisions.length >= 2 && attemptedRevisions[0] > 0);
+    for (let i = 1; i < attemptedRevisions.length; i += 1) {
+      assert.ok(
+        attemptedRevisions[i] > attemptedRevisions[i - 1],
+        `503-injected attempted state_revision not strictly increasing: ${attemptedRevisions[i - 1]} -> ${attemptedRevisions[i]} for order ${order.map((e) => e.event_version).join(",")}`,
+      );
+    }
+    assert.ok(appliedRevisions.length >= 1 && appliedRevisions[0] > 0);
+    for (let i = 1; i < appliedRevisions.length; i += 1) {
+      assert.ok(
+        appliedRevisions[i] > appliedRevisions[i - 1],
+        `503-injected applied state_revision not strictly increasing: ${appliedRevisions[i - 1]} -> ${appliedRevisions[i]} for order ${order.map((e) => e.event_version).join(",")}`,
+      );
+    }
     const finalState = eng.tenants.get("tenant-alpha");
     assert.equal(finalState.subscription_id, "sub_alpha_C");
     assert.equal(finalState.status, "canceled");
