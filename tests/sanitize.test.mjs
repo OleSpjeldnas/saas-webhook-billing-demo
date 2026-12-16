@@ -32,7 +32,7 @@ const FORBIDDEN_PATTERNS = [
   { name: "tel_link", regex: new RegExp(["\\btel", ":"].join(""), "gi") },
   {
     name: "phone_number",
-    regex: /(?:(?<![A-Za-z0-9])(?:\+|00)[1-9](?:[\s().-]*\d){6,14}\b|(?<![A-Za-z0-9])\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b)/g,
+    regex: /(?:(?<![A-Za-z0-9])(?:\+|00)[1-9](?:[\s().-]*\d){6,14}(?![A-Za-z0-9])|(?<![A-Za-z0-9])(?:1[\s.-]?)?\(\d{3}\)[\s.-]?\d{3}[\s.-]?\d{4}(?![A-Za-z0-9])|(?<![A-Za-z0-9])(?:1[\s.-])?\d{3}[\s.-]\d{3}[\s.-]\d{4}(?![A-Za-z0-9])|(?<![A-Za-z0-9])1?[2-9]\d{2}[2-9]\d{6}(?![A-Za-z0-9]))/g,
   },
   {
     name: "booking_or_social_contact",

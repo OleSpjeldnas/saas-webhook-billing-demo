@@ -57,6 +57,8 @@ export class BillingWebhookEngine {
     this.downstreamHook = options.downstreamHook || null;
 
     this.tenants = new Map();
+    this.seededTenants = new Map();
+    this.canonicalTenantEvents = new Map();
     this.idempotencyLedger = new Map();
     this.inFlightDeliveries = new Set();
     this.inFlightDlqReplays = new Map();
@@ -112,9 +114,10 @@ export class BillingWebhookEngine {
       },
     ];
     const ts = new Date(this.clockMs()).toISOString();
+    this.seededTenants.clear();
     for (const item of seeded) {
       const catalog = PLAN_CATALOG[item.plan];
-      this.tenants.set(item.tenant_id, {
+      const baseState = {
         tenant_id: item.tenant_id,
         subscription_id: item.subscription_id,
         plan: item.plan,
@@ -124,13 +127,17 @@ export class BillingWebhookEngine {
         last_event_version: item.last_event_version,
         last_event_type: "seeded.initial",
         updated_at: ts,
-      });
+      };
+      this.seededTenants.set(item.tenant_id, clone(baseState));
+      this.tenants.set(item.tenant_id, clone(baseState));
     }
   }
 
   reset() {
     this._epoch += 1;
     this.tenants.clear();
+    this.seededTenants.clear();
+    this.canonicalTenantEvents.clear();
     this.idempotencyLedger.clear();
     this.inFlightDeliveries.clear();
     this.inFlightDlqReplays.clear();
@@ -292,6 +299,46 @@ export class BillingWebhookEngine {
     return { ok: true, statusCode: 200 };
   }
 
+  _tenantStatesEqual(a, b) {
+    if (!a || !b) {
+      return a === b;
+    }
+    return (
+      a.tenant_id === b.tenant_id &&
+      a.subscription_id === b.subscription_id &&
+      a.plan === b.plan &&
+      a.seat_limit === b.seat_limit &&
+      a.status === b.status &&
+      a.last_event_version === b.last_event_version &&
+      a.last_event_type === b.last_event_type &&
+      JSON.stringify(a.entitlements) === JSON.stringify(b.entitlements)
+    );
+  }
+
+  _foldTenantEvents(tenantId, events, fallbackNowIso = "") {
+    let current = this.seededTenants.has(tenantId) ? clone(this.seededTenants.get(tenantId)) : null;
+    const superseded = new Set();
+    const sorted = [...events].sort(
+      (a, b) => a.event_version - b.event_version || String(a.delivery_id).localeCompare(String(b.delivery_id)),
+    );
+    const ignoredReasonByDelivery = new Map();
+
+    for (const ev of sorted) {
+      const isSuperseded = superseded.has(ev.subscription_id);
+      const isStale = Boolean(current && ev.event_version <= current.last_event_version);
+      if (isSuperseded || isStale) {
+        ignoredReasonByDelivery.set(ev.delivery_id, isSuperseded ? "superseded" : "stale");
+        continue;
+      }
+      if (current && current.subscription_id !== ev.subscription_id) {
+        superseded.add(current.subscription_id);
+      }
+      current = this._computeNextTenantState(current, ev, ev._recorded_at || fallbackNowIso);
+    }
+
+    return { state: current, superseded, ignoredReasonByDelivery };
+  }
+
   async _applyEventCore(event, sourceTag, opEpoch = this._epoch) {
     if (opEpoch !== this._epoch) {
       return {
@@ -306,15 +353,27 @@ export class BillingWebhookEngine {
         },
       };
     }
-    const existing = this.tenants.get(event.tenant_id);
-    const superseded = this.supersededSubscriptions.get(event.tenant_id);
-    const isSupersededSub = Boolean(superseded && superseded.has(event.subscription_id));
-    const isStaleVersion = Boolean(existing && event.event_version <= existing.last_event_version);
-    if (isSupersededSub || isStaleVersion) {
+    const existing = this.tenants.get(event.tenant_id) || null;
+    const nowIso = new Date(this.clockMs()).toISOString();
+    const tenantEvents = this.canonicalTenantEvents.get(event.tenant_id) || new Map();
+    const candidateEvent = { ...clone(event), _recorded_at: nowIso };
+    const candidateEvents = [...tenantEvents.values(), candidateEvent];
+    const folded = this._foldTenantEvents(event.tenant_id, candidateEvents, nowIso);
+    const stateChanged = !this._tenantStatesEqual(existing, folded.state);
+
+    if (!stateChanged) {
+      if (!this.canonicalTenantEvents.has(event.tenant_id)) {
+        this.canonicalTenantEvents.set(event.tenant_id, new Map());
+      }
+      this.canonicalTenantEvents.get(event.tenant_id).set(event.delivery_id, candidateEvent);
+      this.supersededSubscriptions.set(event.tenant_id, folded.superseded);
       this.counters.stale_ignored += 1;
+
+      const ignoreKind = folded.ignoredReasonByDelivery.get(event.delivery_id) || "stale";
+      const isSupersededSub = ignoreKind === "superseded" || folded.superseded.has(event.subscription_id);
       const reasonDetail = isSupersededSub
         ? `Superseded subscription ${event.subscription_id} (v${event.event_version}) rejected after tenant transitioned to ${existing?.subscription_id} (v${existing?.last_event_version}, ${existing?.status}); state preserved`
-        : `Incoming v${event.event_version} <= current v${existing.last_event_version} (${existing.status}); state preserved`;
+        : `Incoming v${event.event_version} <= current v${existing?.last_event_version ?? 0} (${existing?.status ?? "none"}); state preserved`;
       const result = {
         statusCode: 200,
         status: "ignored_stale_version",
@@ -330,8 +389,8 @@ export class BillingWebhookEngine {
         event_type: event.event_type,
         event_version: event.event_version,
         status: "ignored_stale_version",
-        first_seen_at: this.idempotencyLedger.get(event.delivery_id)?.first_seen_at || new Date(this.clockMs()).toISOString(),
-        updated_at: new Date(this.clockMs()).toISOString(),
+        first_seen_at: this.idempotencyLedger.get(event.delivery_id)?.first_seen_at || nowIso,
+        updated_at: nowIso,
         response: result,
       });
       this._recordAudit({
@@ -346,8 +405,7 @@ export class BillingWebhookEngine {
       return { applied: false, retryable: false, result };
     }
 
-    const nowIso = new Date(this.clockMs()).toISOString();
-    const nextState = this._computeNextTenantState(existing, event, nowIso);
+    const nextState = folded.state;
     const downstream = await this._invokeDownstream(nextState, event);
     if (opEpoch !== this._epoch) {
       return {
@@ -371,12 +429,11 @@ export class BillingWebhookEngine {
       };
     }
 
-    if (existing && existing.subscription_id !== event.subscription_id) {
-      if (!this.supersededSubscriptions.has(event.tenant_id)) {
-        this.supersededSubscriptions.set(event.tenant_id, new Set());
-      }
-      this.supersededSubscriptions.get(event.tenant_id).add(existing.subscription_id);
+    if (!this.canonicalTenantEvents.has(event.tenant_id)) {
+      this.canonicalTenantEvents.set(event.tenant_id, new Map());
     }
+    this.canonicalTenantEvents.get(event.tenant_id).set(event.delivery_id, candidateEvent);
+    this.supersededSubscriptions.set(event.tenant_id, folded.superseded);
 
     this.tenants.set(event.tenant_id, nextState);
     this.appliedEventHistory.push({
@@ -441,9 +498,12 @@ export class BillingWebhookEngine {
     return { applied: true, retryable: false, result };
   }
 
-  async receiveWebhook({ rawBody, signatureHeader, nowSec }) {
+  async receiveWebhook({ rawBody, signatureHeader, nowSec, expectedEpoch }) {
     const startPerf = nowPerfMs();
-    const opEpoch = this._epoch;
+    const opEpoch = Number.isInteger(expectedEpoch) ? expectedEpoch : this._epoch;
+    if (opEpoch !== this._epoch) {
+      return { statusCode: 409, status: "aborted_by_reset" };
+    }
     this.counters.total_received += 1;
 
     const currentSec = Number.isFinite(nowSec) ? nowSec : Math.floor(this.clockMs() / 1000);
@@ -643,8 +703,17 @@ export class BillingWebhookEngine {
     }
   }
 
-  async processRetryQueue({ forceAll = false, nowMs } = {}) {
-    const opEpoch = this._epoch;
+  async processRetryQueue({ forceAll = false, nowMs, expectedEpoch } = {}) {
+    const opEpoch = Number.isInteger(expectedEpoch) ? expectedEpoch : this._epoch;
+    if (opEpoch !== this._epoch) {
+      return {
+        aborted_by_reset: true,
+        processed_count: 0,
+        remaining_retry_count: this.retryQueue.length,
+        dlq_pending_count: this.dlq.filter((d) => d.status === "pending_manual_replay").length,
+        results: [],
+      };
+    }
     const runPass = async () => {
       if (opEpoch !== this._epoch) {
         return {
@@ -786,8 +855,11 @@ export class BillingWebhookEngine {
     return nextPass;
   }
 
-  async replayDlqItem(dlqId) {
-    const opEpoch = this._epoch;
+  async replayDlqItem(dlqId, { expectedEpoch } = {}) {
+    const opEpoch = Number.isInteger(expectedEpoch) ? expectedEpoch : this._epoch;
+    if (opEpoch !== this._epoch) {
+      return { statusCode: 409, status: "aborted_by_reset", dlq_id: dlqId };
+    }
     const item = this.dlq.find((entry) => entry.dlq_id === dlqId);
     if (!item) {
       return { statusCode: 404, status: "not_found", reason: `DLQ item ${dlqId} not found` };
@@ -877,71 +949,26 @@ export class BillingWebhookEngine {
   }
 
   verifyInvariants() {
-    // Independently replay seeded baseline + applied event history to verify zero state drift.
-    const replay = new Map();
-    const seeded = [
-      { tenant_id: "tenant-alpha", subscription_id: "sub_alpha_01", plan: "starter", status: "active", last_event_version: 1 },
-      { tenant_id: "tenant-bravo", subscription_id: "sub_bravo_01", plan: "growth", status: "active", last_event_version: 2 },
-      { tenant_id: "tenant-charlie", subscription_id: "sub_charlie_01", plan: "starter", status: "active", last_event_version: 1 },
-    ];
-    for (const item of seeded) {
-      const cat = PLAN_CATALOG[item.plan];
-      replay.set(item.tenant_id, {
-        tenant_id: item.tenant_id,
-        subscription_id: item.subscription_id,
-        plan: item.plan,
-        seat_limit: cat.seat_limit,
-        entitlements: [...cat.entitlements],
-        status: item.status,
-        last_event_version: item.last_event_version,
-      });
-    }
+    // Independently fold seeded baseline + canonical accepted event set per tenant to verify arrival-order-independent zero drift.
     let driftCount = 0;
     const seenDeliveries = new Set();
-    const supersededReplay = new Map();
     for (const ev of this.appliedEventHistory) {
       if (seenDeliveries.has(ev.delivery_id)) {
         driftCount += 1;
       }
       seenDeliveries.add(ev.delivery_id);
-      const prev = replay.get(ev.tenant_id);
-      if (prev) {
-        if (ev.event_version <= prev.last_event_version) {
-          driftCount += 1;
-        }
-        if (supersededReplay.get(ev.tenant_id)?.has(ev.subscription_id)) {
-          driftCount += 1;
-        }
-        if (prev.subscription_id !== ev.subscription_id) {
-          if (!supersededReplay.has(ev.tenant_id)) {
-            supersededReplay.set(ev.tenant_id, new Set());
-          }
-          supersededReplay.get(ev.tenant_id).add(prev.subscription_id);
-        }
-      }
-      const next = this._computeNextTenantState(prev, ev, "");
-      replay.set(ev.tenant_id, {
-        tenant_id: next.tenant_id,
-        subscription_id: next.subscription_id,
-        plan: next.plan,
-        seat_limit: next.seat_limit,
-        entitlements: next.entitlements,
-        status: next.status,
-        last_event_version: next.last_event_version,
-      });
     }
 
-    for (const [tenantId, live] of this.tenants.entries()) {
-      const expected = replay.get(tenantId);
-      if (
-        !expected ||
-        live.subscription_id !== expected.subscription_id ||
-        live.plan !== expected.plan ||
-        live.seat_limit !== expected.seat_limit ||
-        live.status !== expected.status ||
-        live.last_event_version !== expected.last_event_version ||
-        JSON.stringify(live.entitlements) !== JSON.stringify(expected.entitlements)
-      ) {
+    const allTenantIds = new Set([
+      ...this.seededTenants.keys(),
+      ...this.tenants.keys(),
+      ...this.canonicalTenantEvents.keys(),
+    ]);
+    for (const tenantId of allTenantIds) {
+      const events = [...(this.canonicalTenantEvents.get(tenantId)?.values() || [])];
+      const expected = this._foldTenantEvents(tenantId, events, "").state;
+      const live = this.tenants.get(tenantId) || null;
+      if (!this._tenantStatesEqual(live, expected)) {
         driftCount += 1;
       }
     }

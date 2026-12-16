@@ -591,3 +591,96 @@ test("reset() epoch guard aborts pre-reset in-flight webhook so it cannot mutate
   assert.equal(engine.idempotencyLedger.has("del_prereset_v2"), false);
   assert.equal(engine.getMetrics().state_drift_count, 0);
 });
+
+test("multi-subscription supersession converges identically across all 24 arrival permutations", async () => {
+  const nowSec = 1_760_000_800;
+  const events = [
+    {
+      delivery_id: "del_perm_b_v2",
+      event_type: "subscription.created",
+      tenant_id: "tenant-alpha",
+      subscription_id: "sub_alpha_B",
+      event_version: 2,
+      plan: "growth",
+      seat_limit: 25,
+    },
+    {
+      delivery_id: "del_perm_c_v3",
+      event_type: "subscription.created",
+      tenant_id: "tenant-alpha",
+      subscription_id: "sub_alpha_C",
+      event_version: 3,
+      plan: "enterprise",
+      seat_limit: 100,
+    },
+    {
+      delivery_id: "del_perm_c_v4",
+      event_type: "subscription.canceled",
+      tenant_id: "tenant-alpha",
+      subscription_id: "sub_alpha_C",
+      event_version: 4,
+    },
+    {
+      delivery_id: "del_perm_b_v5",
+      event_type: "invoice.paid",
+      tenant_id: "tenant-alpha",
+      subscription_id: "sub_alpha_B",
+      event_version: 5,
+      plan: "growth",
+      seat_limit: 25,
+    },
+  ];
+
+  function permute(arr) {
+    if (arr.length <= 1) return [arr];
+    const out = [];
+    for (let i = 0; i < arr.length; i += 1) {
+      const rest = [...arr.slice(0, i), ...arr.slice(i + 1)];
+      for (const p of permute(rest)) out.push([arr[i], ...p]);
+    }
+    return out;
+  }
+
+  const allPerms = permute(events);
+  assert.equal(allPerms.length, 24);
+
+  for (const order of allPerms) {
+    const eng = new BillingWebhookEngine({ clockMs: () => nowSec * 1000 });
+    for (const ev of order) {
+      const rawBody = JSON.stringify(ev);
+      const signatureHeader = await signWebhookPayload({
+        secret: eng.webhookSecret,
+        rawBody,
+        timestampSec: nowSec,
+      });
+      const res = await eng.receiveWebhook({ rawBody, signatureHeader, nowSec });
+      assert.equal(res.statusCode, 200);
+    }
+    const finalState = eng.tenants.get("tenant-alpha");
+    assert.equal(finalState.subscription_id, "sub_alpha_C");
+    assert.equal(finalState.status, "canceled");
+    assert.equal(finalState.plan, "free");
+    assert.equal(finalState.seat_limit, 3);
+    assert.equal(finalState.last_event_version, 4);
+    assert.deepEqual(finalState.entitlements, ["core_api"]);
+    assert.equal(eng.getMetrics().state_drift_count, 0);
+  }
+});
+
+test("runScenario() aborts cleanly when engine.reset() fires before first signWebhookPayload resolves", async () => {
+  const { DEMO_SCENARIOS, runScenario } = await import("../src/scenarios.mjs");
+  for (const { id: scenarioId } of DEMO_SCENARIOS) {
+    const eng = new BillingWebhookEngine();
+    const pending = runScenario(eng, scenarioId);
+    eng.reset();
+    const res = await pending;
+    assert.equal(res.aborted, true, `${scenarioId} should abort when reset() fires immediately`);
+    assert.equal(eng.getMetrics().total_received, 0, `${scenarioId} must not record post-reset webhooks`);
+    assert.equal(eng.tenants.get("tenant-alpha").plan, "starter");
+    assert.equal(eng.tenants.get("tenant-alpha").seat_limit, 10);
+    assert.equal(eng.tenants.get("tenant-alpha").last_event_version, 1);
+    assert.equal(eng.retryQueue.length, 0);
+    assert.equal(eng.dlq.length, 0);
+    assert.equal(eng.getMetrics().state_drift_count, 0);
+  }
+});

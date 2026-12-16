@@ -82,6 +82,7 @@ function renderScenarios() {
       const id = btn.getAttribute("data-scenario");
       const opts = id === "downstream_503_dlq" ? { autoRecover: false } : {};
       const res = await runScenario(engine, id, opts);
+      if (res && res.aborted) return;
       showLastRun(`Scenario Executed: ${id}`, res);
       renderAll();
     });
@@ -262,7 +263,11 @@ function stopWalkthrough() {
 }
 
 async function runWalkthroughStep(index, autoAdvance = true) {
-  const runId = walkthroughRunId;
+  if (walkthroughTimer) {
+    clearTimeout(walkthroughTimer);
+    walkthroughTimer = null;
+  }
+  const runId = ++walkthroughRunId;
   if (index >= WALKTHROUGH_STEPS.length) {
     stopWalkthrough();
     document.getElementById("wt-step-tag").textContent = "Complete (6 / 6)";
@@ -280,7 +285,7 @@ async function runWalkthroughStep(index, autoAdvance = true) {
   document.getElementById("wt-progress").style.width = `${Math.round(((index + 1) / WALKTHROUGH_STEPS.length) * 100)}%`;
 
   const res = await step.action();
-  if (runId !== walkthroughRunId) {
+  if (runId !== walkthroughRunId || (res && res.aborted)) {
     return;
   }
   showLastRun(`Walkthrough Step ${index + 1}: ${step.title}`, res);
@@ -327,7 +332,9 @@ document.getElementById("btn-toggle-downstream").addEventListener("click", () =>
 });
 
 document.getElementById("btn-process-retries").addEventListener("click", async () => {
-  const res = await engine.processRetryQueue({ forceAll: true });
+  const opEpoch = engine._epoch;
+  const res = await engine.processRetryQueue({ forceAll: true, expectedEpoch: opEpoch });
+  if (opEpoch !== engine._epoch || res.aborted_by_reset) return;
   showLastRun("Retry Worker Pass Executed", res);
   renderAll();
 });

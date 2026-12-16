@@ -44,8 +44,17 @@ export const DEMO_SCENARIOS = Object.freeze([
 ]);
 
 export async function runScenario(engine, scenarioId, options = {}) {
+  const startEpoch = engine._epoch;
   const nowSec = Math.floor(engine.clockMs() / 1000);
   const steps = [];
+  const isAborted = () => engine._epoch !== startEpoch;
+  const abortedResult = () => ({
+    scenario_id: scenarioId,
+    aborted: true,
+    status: "aborted_by_reset",
+    steps,
+    metrics: engine.getMetrics(),
+  });
 
   if (scenarioId === "normal_upgrade") {
     const payload = {
@@ -63,7 +72,14 @@ export async function runScenario(engine, scenarioId, options = {}) {
       rawBody,
       timestampSec: nowSec,
     });
-    const res = await engine.receiveWebhook({ rawBody, signatureHeader: sig, nowSec });
+    if (isAborted()) return abortedResult();
+    const res = await engine.receiveWebhook({
+      rawBody,
+      signatureHeader: sig,
+      nowSec,
+      expectedEpoch: startEpoch,
+    });
+    if (isAborted() || res.status === "aborted_by_reset") return abortedResult();
     steps.push({ label: "POST /webhooks/billing (tenant-alpha v2 upgrade)", response: res });
   } else if (scenarioId === "duplicate_storm") {
     const payload = {
@@ -81,8 +97,16 @@ export async function runScenario(engine, scenarioId, options = {}) {
       rawBody,
       timestampSec: nowSec,
     });
+    if (isAborted()) return abortedResult();
     for (let i = 1; i <= 3; i += 1) {
-      const res = await engine.receiveWebhook({ rawBody, signatureHeader: sig, nowSec });
+      if (isAborted()) return abortedResult();
+      const res = await engine.receiveWebhook({
+        rawBody,
+        signatureHeader: sig,
+        nowSec,
+        expectedEpoch: startEpoch,
+      });
+      if (isAborted() || res.status === "aborted_by_reset") return abortedResult();
       steps.push({ label: `Delivery attempt #${i} (same delivery_id)`, response: res });
     }
   } else if (scenarioId === "out_of_order_race") {
@@ -99,11 +123,14 @@ export async function runScenario(engine, scenarioId, options = {}) {
       rawBody: rawCancel,
       timestampSec: nowSec,
     });
+    if (isAborted()) return abortedResult();
     const res1 = await engine.receiveWebhook({
       rawBody: rawCancel,
       signatureHeader: sigCancel,
       nowSec,
+      expectedEpoch: startEpoch,
     });
+    if (isAborted() || res1.status === "aborted_by_reset") return abortedResult();
     steps.push({ label: "1) subscription.canceled (v4) arrives first", response: res1 });
 
     const latePaidPayload = {
@@ -121,11 +148,14 @@ export async function runScenario(engine, scenarioId, options = {}) {
       rawBody: rawLate,
       timestampSec: nowSec,
     });
+    if (isAborted()) return abortedResult();
     const res2 = await engine.receiveWebhook({
       rawBody: rawLate,
       signatureHeader: sigLate,
       nowSec,
+      expectedEpoch: startEpoch,
     });
+    if (isAborted() || res2.status === "aborted_by_reset") return abortedResult();
     steps.push({ label: "2) Delayed invoice.paid (v3) arrives out-of-order", response: res2 });
   } else if (scenarioId === "security_attack") {
     const forgedPayload = {
@@ -139,11 +169,14 @@ export async function runScenario(engine, scenarioId, options = {}) {
     };
     const rawForged = JSON.stringify(forgedPayload);
     const badSig = `t=${nowSec},v1=${"a".repeat(64)}`;
+    if (isAborted()) return abortedResult();
     const res1 = await engine.receiveWebhook({
       rawBody: rawForged,
       signatureHeader: badSig,
       nowSec,
+      expectedEpoch: startEpoch,
     });
+    if (isAborted() || res1.status === "aborted_by_reset") return abortedResult();
     steps.push({ label: "1) Tampered payload with forged HMAC", response: res1 });
 
     const staleTs = nowSec - 900; // 15 minutes old (> 300s replay window)
@@ -152,13 +185,17 @@ export async function runScenario(engine, scenarioId, options = {}) {
       rawBody: rawForged,
       timestampSec: staleTs,
     });
+    if (isAborted()) return abortedResult();
     const res2 = await engine.receiveWebhook({
       rawBody: rawForged,
       signatureHeader: staleSig,
       nowSec,
+      expectedEpoch: startEpoch,
     });
+    if (isAborted() || res2.status === "aborted_by_reset") return abortedResult();
     steps.push({ label: "2) Valid HMAC but 15-minute-old replay timestamp", response: res2 });
   } else if (scenarioId === "downstream_503_dlq") {
+    if (isAborted()) return abortedResult();
     engine.setDownstreamHealth(
       false,
       "503 Service Unavailable: Entitlement provisioning adapter unreachable",
@@ -178,22 +215,33 @@ export async function runScenario(engine, scenarioId, options = {}) {
       rawBody,
       timestampSec: nowSec,
     });
-    const res1 = await engine.receiveWebhook({ rawBody, signatureHeader: sig, nowSec });
+    if (isAborted()) return abortedResult();
+    const res1 = await engine.receiveWebhook({
+      rawBody,
+      signatureHeader: sig,
+      nowSec,
+      expectedEpoch: startEpoch,
+    });
+    if (isAborted() || res1.status === "aborted_by_reset") return abortedResult();
     steps.push({ label: "1) Initial webhook hits downstream 503 -> Retry Queue", response: res1 });
 
-    const retry1 = await engine.processRetryQueue({ forceAll: true });
+    const retry1 = await engine.processRetryQueue({ forceAll: true, expectedEpoch: startEpoch });
+    if (isAborted() || retry1.aborted_by_reset) return abortedResult();
     steps.push({ label: "2) Retry attempt #2 (backoff 2000ms) -> still 503", response: retry1 });
 
-    const retry2 = await engine.processRetryQueue({ forceAll: true });
+    const retry2 = await engine.processRetryQueue({ forceAll: true, expectedEpoch: startEpoch });
+    if (isAborted() || retry2.aborted_by_reset) return abortedResult();
     steps.push({ label: "3) Retry attempt #3 exhausted -> Moved to DLQ", response: retry2 });
 
     if (options.autoRecover !== false) {
+      if (isAborted()) return abortedResult();
       engine.setDownstreamHealth(true);
       const pendingDlq = engine.dlq.find(
         (d) => d.delivery_id === payload.delivery_id && d.status === "pending_manual_replay",
       );
       if (pendingDlq) {
-        const replayed = await engine.replayDlqItem(pendingDlq.dlq_id);
+        const replayed = await engine.replayDlqItem(pendingDlq.dlq_id, { expectedEpoch: startEpoch });
+        if (isAborted() || replayed.status === "aborted_by_reset") return abortedResult();
         steps.push({
           label: `4) Downstream restored -> Manual DLQ replay (${pendingDlq.dlq_id})`,
           response: replayed,
@@ -204,6 +252,7 @@ export async function runScenario(engine, scenarioId, options = {}) {
     throw new Error(`Unknown scenario: ${scenarioId}`);
   }
 
+  if (isAborted()) return abortedResult();
   return {
     scenario_id: scenarioId,
     steps,
