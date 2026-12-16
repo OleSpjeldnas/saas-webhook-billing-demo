@@ -27,7 +27,7 @@ function walkFiles(dir) {
 }
 
 const JS_HWS = " \\t\\f\\v\\u00a0\\u1680\\u2000-\\u200a\\u202f\\u205f\\u3000\\ufeff";
-const HANDLE_PREFIX = "(?:(?<=<!--)|(?<![A-Za-z0-9_])(?<![A-Za-z0-9_]-)(?<!--))";
+const BARE_LABEL_PREFIX = "(?:(?<=<!--)|(?<![A-Za-z0-9_])(?<![A-Za-z0-9_]-)(?<!--))";
 
 const FORBIDDEN_PATTERNS = [
   { name: "email_address", regex: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g },
@@ -59,9 +59,9 @@ const FORBIDDEN_PATTERNS = [
         ["dis", "cord\\.gg"].join(""),
         ["dis", "cord\\.com/invite"].join(""),
         ["slack", "\\.com/invite"].join(""),
-        `${HANDLE_PREFIX}(?:${["dis", "cord"].join("")}|${["tele", "gram"].join("")}|${["twit", "ter"].join("")}|${["insta", "gram"].join("")}|${["tik", "tok"].join("")}|${["linked", "in"].join("")}|${["sk", "ype"].join("")}|${["th", "reads"].join("")}|${["blue", "sky"].join("")}|${["bs", "ky"].join("")}|${["sig", "nal"].join("")}|${["whats", "app"].join("")}|${["we", "chat"].join("")}|${["snap", "chat"].join("")}|${["sl", "ack"].join("")}|x|tg|ig|wa)\\s+(?:handle|username|user|id)\\s*:\\s*\\x40?[A-Za-z0-9_.-]{2,32}`,
-        `${HANDLE_PREFIX}(?:${["dis", "cord"].join("")}|${["tele", "gram"].join("")}|${["twit", "ter"].join("")}|${["insta", "gram"].join("")}|${["tik", "tok"].join("")}|${["linked", "in"].join("")}|${["sk", "ype"].join("")}|${["blue", "sky"].join("")}|${["bs", "ky"].join("")}|${["whats", "app"].join("")}|${["we", "chat"].join("")}|${["snap", "chat"].join("")}|tg|ig|wa)[${JS_HWS}]*:[${JS_HWS}]*\\x40?[A-Za-z0-9_.-]{2,32}`,
-        `${HANDLE_PREFIX}(?:(?:dm|contact)(?:\\s+(?:me|us))?|reach\\s+(?:me|us|out)|(?:message|msg|ping|chat|find|add|follow|text)\\s+(?:me|us))\\s+(?:on|via|at)\\s+(?:${["dis", "cord"].join("")}|${["tele", "gram"].join("")}|${["twit", "ter"].join("")}|${["insta", "gram"].join("")}|${["tik", "tok"].join("")}|${["linked", "in"].join("")}|${["sk", "ype"].join("")}|${["th", "reads"].join("")}|${["blue", "sky"].join("")}|${["bs", "ky"].join("")}|${["sig", "nal"].join("")}|${["whats", "app"].join("")}|${["we", "chat"].join("")}|${["snap", "chat"].join("")}|${["sl", "ack"].join("")}|x|tg|ig|wa)\\s*:\\s*\\x40?[A-Za-z0-9_.-]{2,32}`,
+        `(?<![A-Za-z0-9_])(?:${["dis", "cord"].join("")}|${["tele", "gram"].join("")}|${["twit", "ter"].join("")}|${["insta", "gram"].join("")}|${["tik", "tok"].join("")}|${["linked", "in"].join("")}|${["sk", "ype"].join("")}|${["th", "reads"].join("")}|${["blue", "sky"].join("")}|${["bs", "ky"].join("")}|${["sig", "nal"].join("")}|${["whats", "app"].join("")}|${["we", "chat"].join("")}|${["snap", "chat"].join("")}|${["sl", "ack"].join("")}|x|tg|ig|wa)\\s+(?:handle|username|user|id)\\s*:\\s*\\x40?[A-Za-z0-9_.-]{2,32}`,
+        `${BARE_LABEL_PREFIX}(?:${["dis", "cord"].join("")}|${["tele", "gram"].join("")}|${["twit", "ter"].join("")}|${["insta", "gram"].join("")}|${["tik", "tok"].join("")}|${["linked", "in"].join("")}|${["sk", "ype"].join("")}|${["blue", "sky"].join("")}|${["bs", "ky"].join("")}|${["whats", "app"].join("")}|${["we", "chat"].join("")}|${["snap", "chat"].join("")}|tg|ig|wa)[${JS_HWS}]*:[${JS_HWS}]*\\x40?[A-Za-z0-9_.-]{2,32}`,
+        `(?<![A-Za-z0-9_])(?:(?:chat|connect)\\s+with\\s+(?:me|us)|get\\s+in\\s+touch(?:\\s+with\\s+(?:me|us))?|send\\s+(?:me|us)\\s+a\\s+(?:message|dm|note)|(?:dm|contact)(?:\\s+(?:me|us))?|reach\\s+(?:me|us|out(?:\\s+to\\s+(?:me|us))?)|(?:message|msg|ping|chat|find|add|follow|text)\\s+(?:me|us))\\s+(?:directly\\s+)?(?:on|via|at)\\s+(?:${["dis", "cord"].join("")}|${["tele", "gram"].join("")}|${["twit", "ter"].join("")}|${["insta", "gram"].join("")}|${["tik", "tok"].join("")}|${["linked", "in"].join("")}|${["sk", "ype"].join("")}|${["th", "reads"].join("")}|${["blue", "sky"].join("")}|${["bs", "ky"].join("")}|${["sig", "nal"].join("")}|${["whats", "app"].join("")}|${["we", "chat"].join("")}|${["snap", "chat"].join("")}|${["sl", "ack"].join("")}|x|tg|ig|wa)\\s*:\\s*\\x40?[A-Za-z0-9_.-]{2,32}`,
       ].join("|"),
       "gi",
     ),
@@ -130,6 +130,14 @@ test("social handle sanitizer catches dotted prefixes and platform-labeled handl
     `DM me on ${"dis" + "cord"}:\ndemo_ops`,
     `Message me on ${"insta" + "gram"}:\r\n  demo_ops`,
     `Reach out via ${"sig" + "nal"}:\ndemo_ops.01`,
+    `Reach out to me via ${"sig" + "nal"}: demo_ops.01`,
+    `Chat with me on ${"sl" + "ack"}: demo_ops`,
+    `Connect with me ${"on"} X: demo_ops`,
+    `Get in touch via ${"sig" + "nal"}: demo_ops.01`,
+    `Send me a message on ${"th" + "reads"}: demo_ops`,
+    `--${"dis" + "cord"} ${"handle"}: demo_ops`,
+    `--${"insta" + "gram"} ${"handle"}: demo_ops`,
+    `--DM me on ${"sl" + "ack"}: demo_ops`,
     `${"sig" + "nal"} ${"handle"}: demo_ops.01`,
     `${"blue" + "sky"} ${"handle"}: demo_ops.bsky.social`,
     `${"sl" + "ack"} ${"handle"}: demo_ops`,
