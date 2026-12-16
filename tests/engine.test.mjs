@@ -718,6 +718,7 @@ test("multi-subscription supersession converges identically across all 24 arriva
         return { ok: true, statusCode: 200 };
       },
     });
+    let prevStoredVersion = eng.tenants.get("tenant-alpha").last_event_version;
     for (const ev of order) {
       const rawBody = JSON.stringify(ev);
       const signatureHeader = await signWebhookPayload({
@@ -727,9 +728,20 @@ test("multi-subscription supersession converges identically across all 24 arriva
       });
       const res = await eng.receiveWebhook({ rawBody, signatureHeader, nowSec });
       assert.ok(res.statusCode === 200 || res.statusCode === 202);
+      const currentStoredVersion = eng.tenants.get("tenant-alpha").last_event_version;
+      assert.ok(
+        currentStoredVersion >= prevStoredVersion,
+        `503-injected stored version regressed ${prevStoredVersion} -> ${currentStoredVersion} for order ${order.map((e) => e.event_version).join(",")}`,
+      );
+      prevStoredVersion = currentStoredVersion;
     }
     const retryRes = await eng.processRetryQueue({ forceAll: true });
     assert.equal(retryRes.remaining_retry_count, 0);
+    const postRetryVersion = eng.tenants.get("tenant-alpha").last_event_version;
+    assert.ok(
+      postRetryVersion >= prevStoredVersion,
+      `Post-retry stored version regressed ${prevStoredVersion} -> ${postRetryVersion} for order ${order.map((e) => e.event_version).join(",")}`,
+    );
     // Verify strictly increasing attempted and applied revisions OUTSIDE downstreamHook
     assert.ok(attemptedRevisions.length >= 2 && attemptedRevisions[0] > 0);
     for (let i = 1; i < attemptedRevisions.length; i += 1) {

@@ -26,6 +26,8 @@ function walkFiles(dir) {
   return results;
 }
 
+const JS_HWS = " \\t\\v\\f\\u00a0\\u1680\\u2000-\\u200a\\u202f\\u205f\\u3000\\ufeff";
+
 const FORBIDDEN_PATTERNS = [
   { name: "email_address", regex: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g },
   { name: "mail_link", regex: new RegExp(["mail", "to:"].join(""), "gi") },
@@ -56,14 +58,15 @@ const FORBIDDEN_PATTERNS = [
         ["dis", "cord\\.gg"].join(""),
         ["dis", "cord\\.com/invite"].join(""),
         ["slack", "\\.com/invite"].join(""),
-        `(?<![A-Za-z0-9_])(?:${["dis", "cord"].join("")}|${["tele", "gram"].join("")}|${["twit", "ter"].join("")}|${["insta", "gram"].join("")}|${["tik", "tok"].join("")}|${["linked", "in"].join("")}|${["sk", "ype"].join("")}|tg|ig)(?:\\s+handle)?\\s*:\\s*[A-Za-z0-9_.-]{2,32}`,
+        `(?<![A-Za-z0-9_])(?:${["dis", "cord"].join("")}|${["tele", "gram"].join("")}|${["twit", "ter"].join("")}|${["insta", "gram"].join("")}|${["tik", "tok"].join("")}|${["linked", "in"].join("")}|${["sk", "ype"].join("")}|${["th", "reads"].join("")}|${["blue", "sky"].join("")}|${["bs", "ky"].join("")}|${["sig", "nal"].join("")}|${["whats", "app"].join("")}|${["we", "chat"].join("")}|${["snap", "chat"].join("")}|tg|ig|wa)(?:[${JS_HWS}]+(?:handle|username|user|id))?[${JS_HWS}]*:[${JS_HWS}]*\\x40?[A-Za-z0-9_.-]{2,32}`,
+        `(?<![A-Za-z0-9_-])(?:x|${["sl", "ack"].join("")})[${JS_HWS}]+(?:handle|username|user|id)[${JS_HWS}]*:[${JS_HWS}]*\\x40?[A-Za-z0-9_.-]{2,32}`,
       ].join("|"),
       "gi",
     ),
   },
   {
     name: "social_handle",
-    regex: /(?<![A-Za-z0-9._/%+-])\x40(?!media(?![A-Za-z0-9_-])|keyframes(?![A-Za-z0-9_-])|import(?![A-Za-z0-9_-])|supports(?![A-Za-z0-9_-])|layer(?![A-Za-z0-9_-])|font-face(?![A-Za-z0-9_-])|charset(?![A-Za-z0-9_-])|page(?![A-Za-z0-9_-])|dataclass(?![A-Za-z0-9_-])|abstractmethod(?![A-Za-z0-9_-])|property(?![A-Za-z0-9_-])|staticmethod(?![A-Za-z0-9_-])|classmethod(?![A-Za-z0-9_-]))[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,30}[A-Za-z0-9_])(?![A-Za-z0-9_])/gi,
+    regex: /(?<![A-Za-z0-9._/%+-])\x40(?!(?:media|keyframes|import|supports|layer|font-face|charset|page|dataclass|abstractmethod|property|staticmethod|classmethod)(?![A-Za-z0-9_.-]))[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,30}[A-Za-z0-9_])(?![A-Za-z0-9_])/gi,
   },
 ];
 
@@ -94,5 +97,43 @@ test("required Controlled-Environment Demonstration label appears in README, UI,
       content.includes("Controlled-Environment Demonstration"),
       `Missing 'Controlled-Environment Demonstration' label in ${rel}`,
     );
+  }
+});
+
+test("social handle sanitizer catches dotted prefixes and platform-labeled handles without false positives", () => {
+  const handleRule = FORBIDDEN_PATTERNS.find((r) => r.name === "social_handle");
+  const socialRule = FORBIDDEN_PATTERNS.find((r) => r.name === "booking_or_social_contact");
+  const at = String.fromCharCode(64);
+  for (const sample of [
+    `DM ${at}media.team`,
+    `Reach ${at}page.ops`,
+    `Ping (${at}ops.team-01).`,
+    `${at}media_ops`,
+  ]) {
+    handleRule.regex.lastIndex = 0;
+    assert.ok(handleRule.regex.test(sample), `Failed to detect standalone handle: ${sample}`);
+  }
+  for (const sample of [
+    `X ${"handle"}: demo_ops`,
+    `X\u00a0${"handle"}:\u00a0demo_ops`,
+    `${"th" + "reads"} ${"handle"}: demo_ops`,
+    `${"sig" + "nal"} ${"handle"}: demo_ops.01`,
+    `${"blue" + "sky"} ${"handle"}: demo_ops.bsky.social`,
+    `${"sl" + "ack"} ${"handle"}: demo_ops`,
+    `${"dis" + "cord"}: ops_lead_01`,
+  ]) {
+    socialRule.regex.lastIndex = 0;
+    assert.ok(socialRule.regex.test(sample), `Failed to detect labeled social handle: ${sample}`);
+  }
+  for (const allowed of [
+    `${at}media (max-width: 640px) {}`,
+    `uses: actions/checkout${at}v4`,
+    "overflow-x: auto;",
+    "for t in threads:\n    t.start()",
+  ]) {
+    handleRule.regex.lastIndex = 0;
+    socialRule.regex.lastIndex = 0;
+    assert.equal(handleRule.regex.test(allowed), false, `False positive in social_handle: ${allowed}`);
+    assert.equal(socialRule.regex.test(allowed), false, `False positive in social_contact: ${allowed}`);
   }
 });
