@@ -24,7 +24,7 @@ Zero-dependency Node.js (`>=18`) ES-module implementation where the browser stag
 - **HMAC-SHA256 + Replay Window (`src/crypto.mjs`):** Constant-time signature verification (`t=<unix>,v1=<hex>`) with configurable 300-second replay window; bit-for-bit verified against `node:crypto`.
 - **Idempotency Ledger (`src/engine.mjs`):** Tracks every `delivery_id` across direct applies, retry scheduling, and DLQ parking so repeated deliveries never double-mutate tenant state.
 - **Monotonic Event-Version Ordering:** Rejects stale out-of-order events (`event_version <= last_event_version`) with `ignored_stale_version` and full audit trail visibility.
-- **Exponential Backoff Retry Queue + Dead-Letter Queue (DLQ):** Transient downstream `503` failures retry with exponential backoff (`1s -> 2s -> 4s`), park in DLQ after exhaustion, and support safe manual replay (`POST /queues/dlq/:dlqId/replay`) that still enforces monotonic version safety.
+- **Exponential Backoff Retry Queue + Dead-Letter Queue (DLQ):** Transient downstream `503` failures schedule exponential backoffs (`1s` -> `2s` across `3` total attempts), park in DLQ after exhaustion, and support safe manual replay (`POST /queues/dlq/:dlqId/replay`) that still enforces monotonic version safety.
 - **Multi-Tenant State Isolation + Append-Only Audit Log + OpenAPI 3.1 Contract (`openapi.yaml`).**
 
 ## Architecture

@@ -39,7 +39,7 @@ export const DEMO_SCENARIOS = Object.freeze([
     title: "5. Downstream 503 -> Backoff -> DLQ -> Replay",
     badge: "Fault Recovery",
     summary:
-      "Downstream provisioning fails with 503 for tenant-charlie Enterprise upgrade. Retries with exponential backoff (1s/2s/4s), parks in DLQ, then recovers cleanly via manual replay.",
+      "Downstream provisioning fails with 503 for tenant-charlie Enterprise upgrade. Schedules exponential backoffs (1s then 2s across 3 total attempts), parks in DLQ, then recovers cleanly via manual replay.",
   },
 ]);
 

@@ -168,3 +168,156 @@ test("multi-tenant isolation keeps sibling tenants unaffected by updates", async
   assert.equal(engine.tenants.get("tenant-charlie").plan, "starter");
   assert.equal(engine.tenants.get("tenant-charlie").last_event_version, 1);
 });
+
+test("rejects non-string plan values such as array coercion", async () => {
+  const engine = new BillingWebhookEngine();
+  const payload = {
+    delivery_id: "del_invalid_plan_array",
+    event_type: "subscription.updated",
+    tenant_id: "tenant-alpha",
+    subscription_id: "sub_alpha_01",
+    event_version: 2,
+    plan: ["growth"],
+  };
+  const rawBody = JSON.stringify(payload);
+  const sig = await signWebhookPayload({
+    secret: engine.webhookSecret,
+    rawBody,
+    timestampSec: Math.floor(Date.now() / 1000),
+  });
+  const res = await engine.receiveWebhook({ rawBody, signatureHeader: sig });
+  assert.equal(res.statusCode, 400);
+  assert.equal(res.status, "rejected");
+  assert.equal(engine.tenants.get("tenant-alpha").plan, "starter");
+});
+
+test("concurrent identical deliveries and concurrent DLQ replays apply strictly once", async () => {
+  let downstreamCalls = 0;
+  let releaseDownstream;
+  const barrier = new Promise((resolve) => {
+    releaseDownstream = resolve;
+  });
+  const engine = new BillingWebhookEngine({
+    downstreamHook: async () => {
+      downstreamCalls += 1;
+      await barrier;
+      return { ok: true, statusCode: 200 };
+    },
+  });
+  const payload = {
+    delivery_id: "del_concurrent_001",
+    event_type: "subscription.updated",
+    tenant_id: "tenant-alpha",
+    subscription_id: "sub_alpha_01",
+    event_version: 2,
+    plan: "growth",
+  };
+  const rawBody = JSON.stringify(payload);
+  const sig = await signWebhookPayload({
+    secret: engine.webhookSecret,
+    rawBody,
+    timestampSec: Math.floor(Date.now() / 1000),
+  });
+
+  const p1 = engine.receiveWebhook({ rawBody, signatureHeader: sig });
+  const p2 = engine.receiveWebhook({ rawBody, signatureHeader: sig });
+  releaseDownstream();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(downstreamCalls, 1);
+  assert.deepEqual([r1.status, r2.status].sort(), ["applied", "deduplicated"]);
+  assert.equal(engine.getMetrics().state_drift_count, 0);
+
+  // Concurrent DLQ replay test
+  let failDownstream = true;
+  let dlqCalls = 0;
+  let releaseDlq;
+  const dlqBarrier = new Promise((resolve) => {
+    releaseDlq = resolve;
+  });
+  const dlqEngine = new BillingWebhookEngine({
+    downstreamHook: async () => {
+      if (failDownstream) {
+        return { ok: false, statusCode: 503, error: "503 outage" };
+      }
+      dlqCalls += 1;
+      await dlqBarrier;
+      return { ok: true, statusCode: 200 };
+    },
+  });
+  const dlqPayload = {
+    delivery_id: "del_concurrent_dlq_001",
+    event_type: "subscription.updated",
+    tenant_id: "tenant-charlie",
+    subscription_id: "sub_charlie_01",
+    event_version: 2,
+    plan: "enterprise",
+  };
+  const dlqRaw = JSON.stringify(dlqPayload);
+  const dlqSig = await signWebhookPayload({
+    secret: dlqEngine.webhookSecret,
+    rawBody: dlqRaw,
+    timestampSec: Math.floor(Date.now() / 1000),
+  });
+  await dlqEngine.receiveWebhook({ rawBody: dlqRaw, signatureHeader: dlqSig });
+  await dlqEngine.processRetryQueue({ forceAll: true });
+  await dlqEngine.processRetryQueue({ forceAll: true });
+  assert.equal(dlqEngine.dlq.length, 1);
+  const dlqId = dlqEngine.dlq[0].dlq_id;
+
+  failDownstream = false;
+  const rp1 = dlqEngine.replayDlqItem(dlqId);
+  const rp2 = dlqEngine.replayDlqItem(dlqId);
+  releaseDlq();
+  const [dr1, dr2] = await Promise.all([rp1, rp2]);
+  assert.equal(dlqCalls, 1);
+  assert.deepEqual([dr1.status, dr2.status].sort(), ["already_replayed", "applied_after_dlq_replay"]);
+  assert.equal(dlqEngine.getMetrics().state_drift_count, 0);
+});
+
+test("delayed event from superseded subscription cannot restore canceled replacement entitlements", async () => {
+  const engine = new BillingWebhookEngine();
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  // Tenant upgrades to a replacement subscription (v3) then cancels it (v4)
+  const replacePayload = {
+    delivery_id: "del_alpha_sub02_v3",
+    event_type: "subscription.created",
+    tenant_id: "tenant-alpha",
+    subscription_id: "sub_alpha_02",
+    event_version: 3,
+    plan: "growth",
+  };
+  const cancelPayload = {
+    delivery_id: "del_alpha_sub02_v4",
+    event_type: "subscription.canceled",
+    tenant_id: "tenant-alpha",
+    subscription_id: "sub_alpha_02",
+    event_version: 4,
+  };
+  const delayedOldSubPayload = {
+    delivery_id: "del_alpha_old_sub01_v2",
+    event_type: "invoice.paid",
+    tenant_id: "tenant-alpha",
+    subscription_id: "sub_alpha_01",
+    event_version: 2,
+    plan: "growth",
+    seat_limit: 25,
+  };
+
+  for (const p of [replacePayload, cancelPayload]) {
+    const rawBody = JSON.stringify(p);
+    const sig = await signWebhookPayload({ secret: engine.webhookSecret, rawBody, timestampSec: nowSec });
+    const res = await engine.receiveWebhook({ rawBody, signatureHeader: sig, nowSec });
+    assert.equal(res.status, "applied");
+  }
+
+  const rawDelayed = JSON.stringify(delayedOldSubPayload);
+  const sigDelayed = await signWebhookPayload({ secret: engine.webhookSecret, rawBody: rawDelayed, timestampSec: nowSec });
+  const staleRes = await engine.receiveWebhook({ rawBody: rawDelayed, signatureHeader: sigDelayed, nowSec });
+  assert.equal(staleRes.statusCode, 200);
+  assert.equal(staleRes.status, "ignored_stale_version");
+  assert.equal(engine.tenants.get("tenant-alpha").status, "canceled");
+  assert.equal(engine.tenants.get("tenant-alpha").plan, "free");
+  assert.equal(engine.tenants.get("tenant-alpha").subscription_id, "sub_alpha_02");
+  assert.equal(engine.getMetrics().state_drift_count, 0);
+});

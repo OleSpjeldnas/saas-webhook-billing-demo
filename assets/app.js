@@ -47,7 +47,7 @@ const WALKTHROUGH_STEPS = [
   {
     title: "Fault Recovery: 503 Outage -> Backoff -> DLQ -> Replay",
     narration:
-      "Executing Scenario 5: downstream provisioning fails 3x with 503 for tenant-charlie. Exponential backoff (1s/2s/4s) exhausts into the DLQ, downstream recovers, and manual DLQ replay restores Enterprise entitlements with 0 state drift.",
+      "Executing Scenario 5: downstream provisioning fails 3x with 503 for tenant-charlie. Exponential backoff (1s then 2s across 3 total attempts) exhausts into the DLQ, downstream recovers, and manual DLQ replay restores Enterprise entitlements with 0 state drift.",
     action: async () => runScenario(engine, "downstream_503_dlq", { autoRecover: true }),
   },
 ];
@@ -271,7 +271,7 @@ async function runWalkthroughStep(index, autoAdvance = true) {
   walkthroughIndex = index;
   const step = WALKTHROUGH_STEPS[index];
   document.getElementById("walkthrough-panel").hidden = false;
-  document.getElementById("wt-step-tag").textContent = `Step ${index + 1} / ${WALKTHROUGH_STEPS.length}`;
+  document.getElementById("wt-step-tag").textContent = `Step ${index + 1} / ${WALKTHROUGH_STEPS.length} (~16s accelerated preview of 90s script)`;
   document.getElementById("wt-title").textContent = step.title;
   document.getElementById("wt-narration").textContent = step.narration;
   document.getElementById("wt-progress").style.width = `${Math.round(((index + 1) / WALKTHROUGH_STEPS.length) * 100)}%`;
