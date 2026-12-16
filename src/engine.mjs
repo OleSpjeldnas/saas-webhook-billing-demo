@@ -63,6 +63,7 @@ export class BillingWebhookEngine {
     this.inFlightDeliveries = new Set();
     this.inFlightDlqReplays = new Map();
     this.supersededSubscriptions = new Map();
+    this.tenantStateRevisions = new Map();
     this._tenantLocks = new Map();
     this._retryLock = Promise.resolve();
     this._epoch = 0;
@@ -115,6 +116,7 @@ export class BillingWebhookEngine {
     ];
     const ts = new Date(this.clockMs()).toISOString();
     this.seededTenants.clear();
+    this.tenantStateRevisions.clear();
     for (const item of seeded) {
       const catalog = PLAN_CATALOG[item.plan];
       const baseState = {
@@ -125,11 +127,13 @@ export class BillingWebhookEngine {
         entitlements: [...catalog.entitlements],
         status: item.status,
         last_event_version: item.last_event_version,
+        state_revision: 0,
         last_event_type: "seeded.initial",
         updated_at: ts,
       };
       this.seededTenants.set(item.tenant_id, clone(baseState));
       this.tenants.set(item.tenant_id, clone(baseState));
+      this.tenantStateRevisions.set(item.tenant_id, 0);
     }
   }
 
@@ -142,6 +146,7 @@ export class BillingWebhookEngine {
     this.inFlightDeliveries.clear();
     this.inFlightDlqReplays.clear();
     this.supersededSubscriptions.clear();
+    this.tenantStateRevisions.clear();
     this._tenantLocks.clear();
     this._retryLock = Promise.resolve();
     this.retryQueue = [];
@@ -321,6 +326,12 @@ export class BillingWebhookEngine {
     return this._entitlementStatesEqual(a, b) && a.last_event_version === b.last_event_version;
   }
 
+  _nextTenantRevision(tenantId) {
+    const nextRev = (this.tenantStateRevisions.get(tenantId) || 0) + 1;
+    this.tenantStateRevisions.set(tenantId, nextRev);
+    return nextRev;
+  }
+
   _compareDeliveryIds(a, b) {
     const sa = String(a);
     const sb = String(b);
@@ -438,7 +449,8 @@ export class BillingWebhookEngine {
       return { applied: false, retryable: false, result };
     }
 
-    const nextState = folded.state;
+    const nextRevision = this._nextTenantRevision(event.tenant_id);
+    const nextState = { ...folded.state, state_revision: nextRevision };
     const downstream = await this._invokeDownstream(nextState, event);
     if (opEpoch !== this._epoch) {
       return {

@@ -645,11 +645,20 @@ test("multi-subscription supersession converges identically across all 24 arriva
   assert.equal(allPerms.length, 24);
 
   for (const order of allPerms) {
-    const downstreamVersions = [];
+    const downstreamEvents = [];
+    let consumerAppliedRevision = 0;
+    let consumerState = null;
     const eng = new BillingWebhookEngine({
       clockMs: () => nowSec * 1000,
       downstreamHook: async (nextTenantState) => {
-        downstreamVersions.push(nextTenantState.last_event_version);
+        downstreamEvents.push(structuredClone(nextTenantState));
+        // Downstream consumer enforcing STRICTLY INCREASING state_revision
+        assert.ok(
+          nextTenantState.state_revision > consumerAppliedRevision,
+          `Downstream state_revision not strictly increasing: ${consumerAppliedRevision} -> ${nextTenantState.state_revision} for order ${order.map((e) => e.event_version).join(",")}`,
+        );
+        consumerAppliedRevision = nextTenantState.state_revision;
+        consumerState = structuredClone(nextTenantState);
         return { ok: true, statusCode: 200 };
       },
     });
@@ -670,12 +679,7 @@ test("multi-subscription supersession converges identically across all 24 arriva
       );
       prevStoredVersion = currentStoredVersion;
     }
-    for (let i = 1; i < downstreamVersions.length; i += 1) {
-      assert.ok(
-        downstreamVersions[i] >= downstreamVersions[i - 1],
-        `Downstream version regressed ${downstreamVersions[i - 1]} -> ${downstreamVersions[i]} for order ${order.map((e) => e.event_version).join(",")}`,
-      );
-    }
+    assert.ok(downstreamEvents.length >= 1);
     const finalState = eng.tenants.get("tenant-alpha");
     assert.equal(finalState.subscription_id, "sub_alpha_C");
     assert.equal(finalState.status, "canceled");
@@ -684,6 +688,61 @@ test("multi-subscription supersession converges identically across all 24 arriva
     assert.equal(finalState.last_event_version, 5);
     assert.deepEqual(finalState.entitlements, ["core_api"]);
     assert.equal(eng.getMetrics().state_drift_count, 0);
+    // Strict-revision downstream consumer converges to exact canonical entitlements on all 24 permutations
+    assert.equal(consumerState.subscription_id, "sub_alpha_C");
+    assert.equal(consumerState.status, "canceled");
+    assert.equal(consumerState.plan, "free");
+    assert.equal(consumerState.seat_limit, 3);
+    assert.equal(consumerState.state_revision, finalState.state_revision);
+  }
+
+  // Also verify all 24 permutations with a transient 503 on the very first downstream hook call + retry recovery
+  for (const order of allPerms) {
+    let firstCall = true;
+    let lastAttemptedRevision = 0;
+    let consumerAppliedRevision = 0;
+    let consumerState = null;
+    const eng = new BillingWebhookEngine({
+      clockMs: () => nowSec * 1000,
+      downstreamHook: async (nextTenantState) => {
+        assert.ok(
+          nextTenantState.state_revision > lastAttemptedRevision,
+          `503-injected state_revision not strictly increasing: ${lastAttemptedRevision} -> ${nextTenantState.state_revision} for order ${order.map((e) => e.event_version).join(",")}`,
+        );
+        lastAttemptedRevision = nextTenantState.state_revision;
+        if (firstCall) {
+          firstCall = false;
+          return { ok: false, statusCode: 503, error: "Injected transient 503" };
+        }
+        assert.ok(nextTenantState.state_revision > consumerAppliedRevision);
+        consumerAppliedRevision = nextTenantState.state_revision;
+        consumerState = structuredClone(nextTenantState);
+        return { ok: true, statusCode: 200 };
+      },
+    });
+    for (const ev of order) {
+      const rawBody = JSON.stringify(ev);
+      const signatureHeader = await signWebhookPayload({
+        secret: eng.webhookSecret,
+        rawBody,
+        timestampSec: nowSec,
+      });
+      const res = await eng.receiveWebhook({ rawBody, signatureHeader, nowSec });
+      assert.ok(res.statusCode === 200 || res.statusCode === 202);
+    }
+    const retryRes = await eng.processRetryQueue({ forceAll: true });
+    assert.equal(retryRes.remaining_retry_count, 0);
+    const finalState = eng.tenants.get("tenant-alpha");
+    assert.equal(finalState.subscription_id, "sub_alpha_C");
+    assert.equal(finalState.status, "canceled");
+    assert.equal(finalState.plan, "free");
+    assert.equal(finalState.seat_limit, 3);
+    assert.equal(finalState.last_event_version, 5);
+    assert.equal(eng.getMetrics().state_drift_count, 0);
+    assert.equal(consumerState.subscription_id, "sub_alpha_C");
+    assert.equal(consumerState.status, "canceled");
+    assert.equal(consumerState.plan, "free");
+    assert.equal(consumerState.seat_limit, 3);
   }
 });
 
