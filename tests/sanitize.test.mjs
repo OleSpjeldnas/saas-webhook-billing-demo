@@ -27,6 +27,7 @@ function walkFiles(dir) {
 }
 
 const JS_HWS = " \\t\\f\\v\\u00a0\\u1680\\u2000-\\u200a\\u202f\\u205f\\u3000\\ufeff";
+const HANDLE_PREFIX = "(?:(?<=<!--)|(?<![A-Za-z0-9_])(?<![A-Za-z0-9_]-)(?<!--))";
 
 const FORBIDDEN_PATTERNS = [
   { name: "email_address", regex: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g },
@@ -58,9 +59,9 @@ const FORBIDDEN_PATTERNS = [
         ["dis", "cord\\.gg"].join(""),
         ["dis", "cord\\.com/invite"].join(""),
         ["slack", "\\.com/invite"].join(""),
-        `(?<![A-Za-z0-9_])(?:${["dis", "cord"].join("")}|${["tele", "gram"].join("")}|${["twit", "ter"].join("")}|${["insta", "gram"].join("")}|${["tik", "tok"].join("")}|${["linked", "in"].join("")}|${["sk", "ype"].join("")}|${["th", "reads"].join("")}|${["blue", "sky"].join("")}|${["bs", "ky"].join("")}|${["sig", "nal"].join("")}|${["whats", "app"].join("")}|${["we", "chat"].join("")}|${["snap", "chat"].join("")}|${["sl", "ack"].join("")}|x|tg|ig|wa)\\s+(?:handle|username|user|id)\\s*:\\s*\\x40?[A-Za-z0-9_.-]{2,32}`,
-        `(?<![A-Za-z0-9_])(?<![A-Za-z0-9_]-)(?:${["dis", "cord"].join("")}|${["tele", "gram"].join("")}|${["twit", "ter"].join("")}|${["insta", "gram"].join("")}|${["tik", "tok"].join("")}|${["linked", "in"].join("")}|${["sk", "ype"].join("")}|${["blue", "sky"].join("")}|${["bs", "ky"].join("")}|${["whats", "app"].join("")}|${["we", "chat"].join("")}|${["snap", "chat"].join("")}|tg|ig|wa)[${JS_HWS}]*:[${JS_HWS}]*\\x40?[A-Za-z0-9_.-]{2,32}`,
-        `(?<![A-Za-z0-9_])(?<![A-Za-z0-9_]-)(?:on|via)[${JS_HWS}]+(?:${["th", "reads"].join("")}|${["sig", "nal"].join("")}|${["sl", "ack"].join("")}|x)[${JS_HWS}]*:[${JS_HWS}]*\\x40?[A-Za-z0-9_.-]{2,32}`,
+        `${HANDLE_PREFIX}(?:${["dis", "cord"].join("")}|${["tele", "gram"].join("")}|${["twit", "ter"].join("")}|${["insta", "gram"].join("")}|${["tik", "tok"].join("")}|${["linked", "in"].join("")}|${["sk", "ype"].join("")}|${["th", "reads"].join("")}|${["blue", "sky"].join("")}|${["bs", "ky"].join("")}|${["sig", "nal"].join("")}|${["whats", "app"].join("")}|${["we", "chat"].join("")}|${["snap", "chat"].join("")}|${["sl", "ack"].join("")}|x|tg|ig|wa)\\s+(?:handle|username|user|id)\\s*:\\s*\\x40?[A-Za-z0-9_.-]{2,32}`,
+        `${HANDLE_PREFIX}(?:${["dis", "cord"].join("")}|${["tele", "gram"].join("")}|${["twit", "ter"].join("")}|${["insta", "gram"].join("")}|${["tik", "tok"].join("")}|${["linked", "in"].join("")}|${["sk", "ype"].join("")}|${["blue", "sky"].join("")}|${["bs", "ky"].join("")}|${["whats", "app"].join("")}|${["we", "chat"].join("")}|${["snap", "chat"].join("")}|tg|ig|wa)[${JS_HWS}]*:[${JS_HWS}]*\\x40?[A-Za-z0-9_.-]{2,32}`,
+        `${HANDLE_PREFIX}(?:(?:dm|contact)(?:\\s+(?:me|us))?|reach\\s+(?:me|us|out)|(?:message|msg|ping|chat|find|add|follow|text)\\s+(?:me|us))\\s+(?:on|via|at)\\s+(?:${["dis", "cord"].join("")}|${["tele", "gram"].join("")}|${["twit", "ter"].join("")}|${["insta", "gram"].join("")}|${["tik", "tok"].join("")}|${["linked", "in"].join("")}|${["sk", "ype"].join("")}|${["th", "reads"].join("")}|${["blue", "sky"].join("")}|${["bs", "ky"].join("")}|${["sig", "nal"].join("")}|${["whats", "app"].join("")}|${["we", "chat"].join("")}|${["snap", "chat"].join("")}|${["sl", "ack"].join("")}|x|tg|ig|wa)\\s*:\\s*\\x40?[A-Za-z0-9_.-]{2,32}`,
       ].join("|"),
       "gi",
     ),
@@ -126,6 +127,9 @@ test("social handle sanitizer catches dotted prefixes and platform-labeled handl
     `${"th" + "reads"} ${"handle"}:\n  demo_ops`,
     `DM me on ${"th" + "reads"}: demo_ops`,
     `Message me on ${"sig" + "nal"}: demo_ops.01`,
+    `DM me on ${"dis" + "cord"}:\ndemo_ops`,
+    `Message me on ${"insta" + "gram"}:\r\n  demo_ops`,
+    `Reach out via ${"sig" + "nal"}:\ndemo_ops.01`,
     `${"sig" + "nal"} ${"handle"}: demo_ops.01`,
     `${"blue" + "sky"} ${"handle"}: demo_ops.bsky.social`,
     `${"sl" + "ack"} ${"handle"}: demo_ops`,
@@ -142,9 +146,15 @@ test("social handle sanitizer catches dotted prefixes and platform-labeled handl
     "for t in threads: t.start()",
     "threads: list[Thread] = []",
     ":root { --signal: red; }",
+    `:root { --${"dis" + "cord"}: rgb(88 101 242); }`,
+    ":root { --tg: 12px; }",
     `if ${"dis" + "cord"}:\n    print('ready')`,
     "foo-wa: bar",
     "data-tg: ok",
+    "# Exit on signal: SIGTERM",
+    "Set limits on x: min=0, max=1",
+    "Average latency on threads: 10 ms",
+    "Error message on threads: timeout",
   ]) {
     handleRule.regex.lastIndex = 0;
     socialRule.regex.lastIndex = 0;
