@@ -1,0 +1,197 @@
+openapi: 3.1.0
+info:
+  title: SaaS Webhook Billing & Entitlement Engine API
+  version: 1.0.0
+  description: >
+    Controlled-Environment Demonstration: Multi-tenant SaaS billing and entitlement
+    webhook ingestion API enforcing HMAC-SHA256 verification, replay-window checks,
+    idempotency ledger deduplication, monotonic event-version ordering, exponential
+    backoff retry scheduling, and Dead-Letter Queue (DLQ) manual replay.
+servers:
+  - url: http://127.0.0.1:8787
+    description: Local Controlled-Environment Demonstration server
+paths:
+  /health:
+    get:
+      summary: Service and downstream provisioning health status
+      responses:
+        "200":
+          description: Service is reachable
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, environment, downstream_healthy]
+                properties:
+                  status:
+                    type: string
+                    example: ok
+                  environment:
+                    type: string
+                    example: Controlled-Environment Demonstration
+                  downstream_healthy:
+                    type: boolean
+  /webhooks/billing:
+    post:
+      summary: Ingest a signed billing webhook event
+      parameters:
+        - name: X-Webhook-Signature
+          in: header
+          required: true
+          description: "Signed HMAC-SHA256 header formatted as t=<unix_seconds>,v1=<64_hex_chars>"
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BillingWebhookEvent"
+      responses:
+        "200":
+          description: Applied, deduplicated, or ignored as stale version
+        "202":
+          description: Downstream transient 5xx failure; event queued for exponential backoff retry
+        "400":
+          description: Invalid JSON or schema validation error
+        "401":
+          description: Invalid HMAC-SHA256 signature or replay window exceeded
+  /tenants:
+    get:
+      summary: List current multi-tenant billing and entitlement state
+      responses:
+        "200":
+          description: Snapshot of all isolated tenant states
+  /tenants/{tenantId}:
+    get:
+      summary: Fetch entitlement state for a single tenant
+      parameters:
+        - name: tenantId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Tenant state found
+        "404":
+          description: Tenant not found
+  /ledger/idempotency:
+    get:
+      summary: Inspect processed webhook delivery IDs in the idempotency ledger
+      responses:
+        "200":
+          description: Idempotency ledger entries
+  /queues/retry:
+    get:
+      summary: Inspect pending exponential backoff retry jobs
+      responses:
+        "200":
+          description: Pending retry jobs
+  /queues/retry/process:
+    post:
+      summary: Trigger retry worker pass for due jobs
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                force_all:
+                  type: boolean
+                  default: false
+      responses:
+        "200":
+          description: Retry pass summary
+  /queues/dlq:
+    get:
+      summary: Inspect Dead-Letter Queue entries
+      responses:
+        "200":
+          description: DLQ items
+  /queues/dlq/{dlqId}/replay:
+    post:
+      summary: Manually replay a Dead-Letter Queue item
+      parameters:
+        - name: dlqId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Replayed cleanly or ignored if superseded by a newer event version
+        "404":
+          description: DLQ item not found
+        "503":
+          description: Downstream provisioning adapter is still unavailable
+  /audit:
+    get:
+      summary: Inspect append-only JSON audit trail
+      responses:
+        "200":
+          description: Audit log entries
+  /metrics:
+    get:
+      summary: Fetch real-time reliability and zero-drift metrics
+      responses:
+        "200":
+          description: Computed operational metrics
+  /admin/downstream:
+    post:
+      summary: Toggle simulated downstream entitlement adapter health for fault-injection testing
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [healthy]
+              properties:
+                healthy:
+                  type: boolean
+                reason:
+                  type: string
+      responses:
+        "200":
+          description: Updated downstream health flag
+components:
+  schemas:
+    BillingWebhookEvent:
+      type: object
+      required:
+        - delivery_id
+        - event_type
+        - tenant_id
+        - subscription_id
+        - event_version
+      properties:
+        delivery_id:
+          type: string
+          example: del_alpha_upgrade_002
+        event_type:
+          type: string
+          enum:
+            - subscription.created
+            - subscription.updated
+            - invoice.paid
+            - invoice.payment_failed
+            - subscription.canceled
+        tenant_id:
+          type: string
+          example: tenant-alpha
+        subscription_id:
+          type: string
+          example: sub_alpha_01
+        event_version:
+          type: integer
+          minimum: 1
+          example: 2
+        plan:
+          type: string
+          enum: [free, starter, growth, enterprise]
+        seat_limit:
+          type: integer
+          minimum: 0
+          maximum: 10000

@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SaaS Webhook Billing &amp; Entitlement Engine — Controlled-Environment Demonstration</title>
+  <link rel="stylesheet" href="./assets/styles.css" />
+</head>
+<body>
+  <div class="env-banner" role="region" aria-label="Environment Notice">
+    <span class="env-pill">Controlled-Environment Demonstration</span>
+    <span>
+      Synthetic multi-tenant sandbox running the exact shared ES module engine (<code>src/engine.mjs</code> &amp; <code>src/crypto.mjs</code>) used by the Node.js REST API and automated CI test suite. No production client data or live payment credentials.
+    </span>
+  </div>
+
+  <header class="hero">
+    <div class="hero-copy">
+      <div class="eyebrow">Full-Stack SaaS / Web App &amp; API Sprint Showcase</div>
+      <h1>Resilient Multi-Tenant SaaS Webhook Billing &amp; Entitlement Engine</h1>
+      <p class="subtitle">
+        Eliminates billing/entitlement desync caused by duplicate provider webhooks, out-of-order subscription races, forged signatures, and transient downstream 5xx failures.
+      </p>
+      <div class="hero-actions">
+        <button id="btn-walkthrough" class="btn btn-primary">Run 90s Guided Walkthrough</button>
+        <button id="btn-step-next" class="btn btn-secondary" hidden>Next Step</button>
+        <button id="btn-reset" class="btn btn-ghost">Reset Sandbox</button>
+        <a class="btn btn-ghost" href="https://github.com/OleSpjeldnas/saas-webhook-billing-demo" target="_blank" rel="noopener noreferrer">View Source &amp; CI Tests</a>
+      </div>
+    </div>
+    <div class="health-card">
+      <div class="health-label">Downstream Provisioning Adapter</div>
+      <div id="downstream-badge" class="status-badge status-ok">HEALTHY (HTTP 200)</div>
+      <button id="btn-toggle-downstream" class="btn btn-small">Simulate 503 Outage</button>
+      <div class="health-meta">Replay Window: <strong>300s</strong> &middot; Max Retries: <strong>3</strong> &middot; Crypto: <strong>HMAC-SHA256</strong></div>
+    </div>
+  </header>
+
+  <section id="walkthrough-panel" class="walkthrough-panel" hidden>
+    <div class="walkthrough-header">
+      <div>
+        <span class="wt-step-tag" id="wt-step-tag">Step 1 / 6</span>
+        <strong id="wt-title">Guided Walkthrough</strong>
+      </div>
+      <button id="btn-stop-walkthrough" class="btn btn-small btn-ghost">Stop Auto-Advance</button>
+    </div>
+    <p id="wt-narration" class="wt-narration"></p>
+    <div class="progress-track">
+      <div id="wt-progress" class="progress-fill" style="width: 0%"></div>
+    </div>
+  </section>
+
+  <section class="metrics-grid" aria-label="Live Operational Metrics">
+    <div class="metric-card">
+      <div class="metric-label">Webhooks Received</div>
+      <div class="metric-value" id="m-total">0</div>
+      <div class="metric-sub" id="m-applied">0 applied</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">Deduplication Rate</div>
+      <div class="metric-value" id="m-dedup">0%</div>
+      <div class="metric-sub" id="m-dedup-count">0 duplicates suppressed</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">Forged / Replay Rejected</div>
+      <div class="metric-value accent-warn" id="m-rejected">0</div>
+      <div class="metric-sub" id="m-stale">0 stale versions ignored</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">p95 Processing Latency</div>
+      <div class="metric-value" id="m-p95">0.00 ms</div>
+      <div class="metric-sub" id="m-recovered">0 retried / 0 DLQ replayed</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">Tenant State Drift</div>
+      <div class="metric-value accent-ok" id="m-drift">0</div>
+      <div class="metric-sub">Verified by independent event replay</div>
+    </div>
+  </section>
+
+  <main class="workspace">
+    <section class="panel">
+      <div class="panel-header">
+        <h2>Interactive Webhook Scenarios</h2>
+        <span class="panel-hint">Click any scenario to execute signed webhooks against the live engine</span>
+      </div>
+      <div id="scenario-list" class="scenario-grid"></div>
+      <div id="last-run-box" class="last-run-box" hidden>
+        <div class="last-run-title" id="last-run-title"></div>
+        <pre id="last-run-output" class="code-box"></pre>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-header">
+        <h2>Multi-Tenant Entitlement State</h2>
+        <span class="panel-hint">Strictly isolated per tenant &middot; Monotonic event_version protected</span>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Tenant</th>
+              <th>Subscription</th>
+              <th>Plan</th>
+              <th>Seats</th>
+              <th>Status</th>
+              <th>Version</th>
+              <th>Entitlements</th>
+            </tr>
+          </thead>
+          <tbody id="tenants-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <div class="two-col">
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Exponential Retry Queue &amp; DLQ</h2>
+          <div class="panel-actions">
+            <button id="btn-process-retries" class="btn btn-small">Process Retry Tick</button>
+          </div>
+        </div>
+        <h3 class="sub-heading">Active Retry Queue (<span id="retry-count">0</span>)</h3>
+        <div id="retry-list" class="stack-list empty-note">No jobs waiting in retry queue.</div>
+        <h3 class="sub-heading">Dead-Letter Queue (<span id="dlq-count">0</span>)</h3>
+        <div id="dlq-list" class="stack-list empty-note">No items parked in DLQ.</div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Idempotency Ledger (<span id="ledger-count">0</span>)</h2>
+          <span class="panel-hint">Deduplicates repeated delivery_id attempts</span>
+        </div>
+        <div class="table-wrap compact">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Delivery ID</th>
+                <th>Tenant</th>
+                <th>Event / Ver</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="ledger-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <section class="panel">
+      <div class="panel-header">
+        <h2>Append-Only JSON Audit Trail (<span id="audit-count">0</span>)</h2>
+        <span class="panel-hint">Newest first &middot; Every accept, dedup, stale ignore, rejection, and replay</span>
+      </div>
+      <div id="audit-list" class="audit-list"></div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <strong>Controlled-Environment Demonstration</strong> &middot; Synthetic tenant IDs (<code>tenant-alpha</code>, <code>tenant-bravo</code>, <code>tenant-charlie</code>) &middot; OpenAPI 3.1 contract &amp; Node.js test suite included in repository &middot; Zero external telemetry or contact endpoints.
+  </footer>
+
+  <script type="module" src="./assets/app.js"></script>
+</body>
+</html>

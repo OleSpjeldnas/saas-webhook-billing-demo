@@ -1,0 +1,16 @@
+{
+  "name": "saas-webhook-billing-demo",
+  "version": "1.0.0",
+  "description": "Controlled-Environment Demonstration: Resilient multi-tenant SaaS webhook billing & entitlement engine with HMAC verification, idempotency, monotonic versioning, exponential retry, and DLQ replay.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "demo": "node src/cli.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "verify:sanitize": "node --test tests/sanitize.test.mjs"
+  }
+}
